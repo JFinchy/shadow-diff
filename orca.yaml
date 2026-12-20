@@ -1,0 +1,6 @@
+# Orca worktree configuration
+# Directories below MUST be gitignored and exist in the main checkout before worktree creation.
+worktree:
+  sharedDirectories: []
+    # - node_modules
+    # - .cache

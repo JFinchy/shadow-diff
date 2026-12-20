@@ -1,0 +1,154 @@
+// Package config loads and validates shadow-diff YAML configuration.
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Defaults applied when fields are omitted.
+const (
+	DefaultListen              = ":8080"
+	DefaultSampleRate          = 0.10
+	DefaultShadowTimeoutMS     = 500
+	DefaultMaxBodyBytes        = 512 * 1024 // 524288
+	DefaultMaxConcurrentShadow = 64
+	DefaultFloatTolerance      = 0.001
+	DefaultJSONLPath           = "./mismatches.jsonl"
+)
+
+// Config is the root shadow-diff configuration.
+type Config struct {
+	Listen     string `yaml:"listen"`
+	PrimaryURL string `yaml:"primary_url"`
+	ShadowURL  string `yaml:"shadow_url"`
+	Safety     Safety `yaml:"safety"`
+	Diff       Diff   `yaml:"diff"`
+	Output     Output `yaml:"output"`
+}
+
+// Safety controls shadow dispatch eligibility and resource bounds.
+type Safety struct {
+	SampleRate          float64 `yaml:"sample_rate"`
+	AllowMutations      bool    `yaml:"allow_mutations"`
+	DryRunHeader        string  `yaml:"dry_run_header"`
+	ShadowTimeoutMS     int     `yaml:"shadow_timeout_ms"`
+	MaxBodyBytes        int64   `yaml:"max_body_bytes"`
+	MaxConcurrentShadow int     `yaml:"max_concurrent_shadow"`
+}
+
+// Diff controls normalization applied before structural comparison.
+type Diff struct {
+	FloatTolerance float64           `yaml:"float_tolerance"`
+	IgnorePaths    []string          `yaml:"ignore_paths"`
+	SortBy         map[string]string `yaml:"sort_by"`
+	PIIPaths       []string          `yaml:"pii_paths"`
+}
+
+// Output controls where mismatch telemetry is written.
+type Output struct {
+	JSONLPath string `yaml:"jsonl_path"`
+}
+
+// Load reads path, applies defaults, and validates the result.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	return Parse(data)
+}
+
+// Parse unmarshals YAML bytes, applies defaults, and validates.
+func Parse(data []byte) (*Config, error) {
+	cfg := defaults()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func defaults() *Config {
+	return &Config{
+		Listen: DefaultListen,
+		Safety: Safety{
+			SampleRate:          DefaultSampleRate,
+			ShadowTimeoutMS:     DefaultShadowTimeoutMS,
+			MaxBodyBytes:        DefaultMaxBodyBytes,
+			MaxConcurrentShadow: DefaultMaxConcurrentShadow,
+		},
+		Diff: Diff{
+			FloatTolerance: DefaultFloatTolerance,
+		},
+		Output: Output{
+			JSONLPath: DefaultJSONLPath,
+		},
+	}
+}
+
+// Validate enforces fail-closed configuration rules.
+func (c *Config) Validate() error {
+	if c.Listen == "" {
+		return fmt.Errorf("listen: required")
+	}
+	if err := validateHTTPURL("primary_url", c.PrimaryURL); err != nil {
+		return err
+	}
+	if err := validateHTTPURL("shadow_url", c.ShadowURL); err != nil {
+		return err
+	}
+	if c.PrimaryURL == c.ShadowURL {
+		return fmt.Errorf("primary_url and shadow_url must differ")
+	}
+	if c.Safety.SampleRate < 0 || c.Safety.SampleRate > 1 {
+		return fmt.Errorf("safety.sample_rate: must be in [0, 1], got %g", c.Safety.SampleRate)
+	}
+	if c.Safety.ShadowTimeoutMS <= 0 {
+		return fmt.Errorf("safety.shadow_timeout_ms: must be > 0, got %d", c.Safety.ShadowTimeoutMS)
+	}
+	if c.Safety.MaxBodyBytes <= 0 {
+		return fmt.Errorf("safety.max_body_bytes: must be > 0, got %d", c.Safety.MaxBodyBytes)
+	}
+	if c.Safety.MaxConcurrentShadow <= 0 {
+		return fmt.Errorf("safety.max_concurrent_shadow: must be > 0, got %d", c.Safety.MaxConcurrentShadow)
+	}
+	if c.Safety.AllowMutations && c.Safety.DryRunHeader == "" {
+		return fmt.Errorf("safety.dry_run_header: required when safety.allow_mutations is true")
+	}
+	if c.Diff.FloatTolerance < 0 {
+		return fmt.Errorf("diff.float_tolerance: must be >= 0, got %g", c.Diff.FloatTolerance)
+	}
+	if c.Output.JSONLPath == "" {
+		return fmt.Errorf("output.jsonl_path: required")
+	}
+	return nil
+}
+
+// ShadowTimeout returns the shadow dispatch timeout as a Duration.
+func (c *Config) ShadowTimeout() time.Duration {
+	return time.Duration(c.Safety.ShadowTimeoutMS) * time.Millisecond
+}
+
+func validateHTTPURL(field, raw string) error {
+	if raw == "" {
+		return fmt.Errorf("%s: required", field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: invalid URL: %w", field, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s: must be http or https, got %q", field, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s: missing host", field)
+	}
+	return nil
+}

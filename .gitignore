@@ -1,0 +1,28 @@
+# Binaries
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent tooling (not part of the published project)
+.beans/
+.beans.yml
+.agents/
+.claude/
+.gemini/
+.opencode/
+.mimocode/
+
+# Runtime output
+mismatches.jsonl
+shadow.yaml
