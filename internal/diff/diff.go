@@ -1,0 +1,347 @@
+// Package diff implements structural JSON comparison with path normalization
+// and edge PII hashing.
+package diff
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+)
+
+// Mismatch is one structural difference between primary and shadow bodies.
+type Mismatch struct {
+	Path       string `json:"path"`        // JSONPath-like, e.g. "$.orders[0].total"
+	Kind       string `json:"kind"`        // value_diff | type_diff | missing_shadow | extra_shadow
+	PrimaryVal any    `json:"primary_val"` // edge-hashed if path matches pii_paths
+	ShadowVal  any    `json:"shadow_val"`
+}
+
+// Kinds of structural mismatch.
+const (
+	KindValueDiff     = "value_diff"
+	KindTypeDiff      = "type_diff"
+	KindMissingShadow = "missing_shadow"
+	KindExtraShadow   = "extra_shadow"
+)
+
+// Options controls normalization before comparison.
+type Options struct {
+	IgnorePaths    []string
+	SortBy         map[string]string // JSONPath → object key used to order array elements
+	FloatTolerance float64
+	PIIPaths       []string
+	// HashPII, when non-nil, replaces values at PIIPaths before emit.
+	// Defaults to SHA-256 hex when nil and PIIPaths are set.
+	HashPII func(path string, val any) any
+}
+
+// Compare normalizes both bodies and returns structural mismatches.
+// Unparseable bodies yield a single type_diff-style mismatch via error.
+func Compare(primaryBody, shadowBody []byte, opts Options) ([]Mismatch, error) {
+	var p, s any
+	if err := json.Unmarshal(primaryBody, &p); err != nil {
+		return nil, fmt.Errorf("parse primary: %w", err)
+	}
+	if err := json.Unmarshal(shadowBody, &s); err != nil {
+		return nil, fmt.Errorf("parse shadow: %w", err)
+	}
+
+	p = normalize(p, opts, "$")
+	s = normalize(s, opts, "$")
+
+	hash := opts.HashPII
+	if hash == nil && len(opts.PIIPaths) > 0 {
+		hash = DefaultPIIHasher
+	}
+
+	var out []Mismatch
+	diffValues("$", p, s, opts, hash, &out)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// normalize deep-copies v applying ignore_paths removal and sort_by ordering.
+func normalize(v any, opts Options, path string) any {
+	if matchesAny(path, opts.IgnorePaths) {
+		return nil // ignored paths are stripped from both sides before compare
+	}
+
+	switch node := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, child := range node {
+			cp := joinKey(path, k)
+			if matchesAny(cp, opts.IgnorePaths) {
+				continue
+			}
+			out[k] = normalize(child, opts, cp)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, child := range node {
+			out[i] = normalize(child, opts, fmt.Sprintf("%s[%d]", path, i))
+		}
+		if key, ok := opts.SortBy[path]; ok {
+			out = sortArrayBy(out, key)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func diffValues(path string, p, s any, opts Options, hash func(string, any) any, out *[]Mismatch) {
+	// After normalize, ignored paths are gone from both trees.
+	pMap, pIsMap := p.(map[string]any)
+	sMap, sIsMap := s.(map[string]any)
+	if pIsMap && sIsMap {
+		seen := make(map[string]bool, len(pMap)+len(sMap))
+		for k, pv := range pMap {
+			seen[k] = true
+			cp := joinKey(path, k)
+			sv, ok := sMap[k]
+			if !ok {
+				*out = append(*out, Mismatch{
+					Path:       cp,
+					Kind:       KindMissingShadow,
+					PrimaryVal: maybeHash(cp, pv, hash),
+					ShadowVal:  nil,
+				})
+				continue
+			}
+			diffValues(cp, pv, sv, opts, hash, out)
+		}
+		for k, sv := range sMap {
+			if seen[k] {
+				continue
+			}
+			cp := joinKey(path, k)
+			*out = append(*out, Mismatch{
+				Path:       cp,
+				Kind:       KindExtraShadow,
+				PrimaryVal: nil,
+				ShadowVal:  maybeHash(cp, sv, hash),
+			})
+		}
+		return
+	}
+
+	pArr, pIsArr := p.([]any)
+	sArr, sIsArr := s.([]any)
+	if pIsArr && sIsArr {
+		n := len(pArr)
+		if len(sArr) > n {
+			n = len(sArr)
+		}
+		for i := 0; i < n; i++ {
+			cp := fmt.Sprintf("%s[%d]", path, i)
+			switch {
+			case i >= len(pArr):
+				*out = append(*out, Mismatch{
+					Path:       cp,
+					Kind:       KindExtraShadow,
+					PrimaryVal: nil,
+					ShadowVal:  maybeHash(cp, sArr[i], hash),
+				})
+			case i >= len(sArr):
+				*out = append(*out, Mismatch{
+					Path:       cp,
+					Kind:       KindMissingShadow,
+					PrimaryVal: maybeHash(cp, pArr[i], hash),
+					ShadowVal:  nil,
+				})
+			default:
+				diffValues(cp, pArr[i], sArr[i], opts, hash, out)
+			}
+		}
+		return
+	}
+
+	// Leaf comparison (or type mismatch).
+	if !sameKind(p, s) {
+		*out = append(*out, Mismatch{
+			Path:       path,
+			Kind:       KindTypeDiff,
+			PrimaryVal: maybeHash(path, p, hash),
+			ShadowVal:  maybeHash(path, s, hash),
+		})
+		return
+	}
+	if !valuesEqual(p, s, opts.FloatTolerance) {
+		*out = append(*out, Mismatch{
+			Path:       path,
+			Kind:       KindValueDiff,
+			PrimaryVal: maybeHash(path, p, hash),
+			ShadowVal:  maybeHash(path, s, hash),
+		})
+	}
+}
+
+func maybeHash(path string, v any, hash func(string, any) any) any {
+	if hash == nil {
+		return v
+	}
+	return hash(path, v)
+}
+
+func sameKind(a, b any) bool {
+	switch a.(type) {
+	case map[string]any:
+		_, ok := b.(map[string]any)
+		return ok
+	case []any:
+		_, ok := b.([]any)
+		return ok
+	case string:
+		_, ok := b.(string)
+		return ok
+	case bool:
+		_, ok := b.(bool)
+		return ok
+	case nil:
+		return b == nil
+	case float64:
+		_, ok := b.(float64)
+		return ok
+	default:
+		// json.Number or other
+		return fmt.Sprintf("%T", a) == fmt.Sprintf("%T", b)
+	}
+}
+
+func valuesEqual(a, b any, tol float64) bool {
+	af, aIsFloat := a.(float64)
+	bf, bIsFloat := b.(float64)
+	if aIsFloat && bIsFloat {
+		if tol > 0 && math.Abs(af-bf) <= tol {
+			return true
+		}
+		return af == bf || (math.IsNaN(af) && math.IsNaN(bf))
+	}
+	// Use canonical JSON for stable equality of strings/bools/nil.
+	ab, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return string(ab) == string(bb)
+}
+
+func joinKey(path, key string) string {
+	if path == "$" {
+		return "$." + key
+	}
+	return path + "." + key
+}
+
+// matchesAny reports whether path matches any pattern.
+// Patterns support exact match and a trailing ".*" prefix wildcard on the
+// final segment (e.g. "$.items.*.id"), plus "$" root.
+func matchesAny(path string, patterns []string) bool {
+	for _, pat := range patterns {
+		if pathMatches(path, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathMatches(path, pattern string) bool {
+	if pattern == path {
+		return true
+	}
+	if strings.HasSuffix(pattern, ".*") {
+		prefix := strings.TrimSuffix(pattern, ".*")
+		// prefix matches path or an ancestor of path's children under prefix
+		if path == prefix {
+			return true
+		}
+		if strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[") {
+			return true
+		}
+	}
+	if pattern == "$" {
+		return true
+	}
+	return false
+}
+
+// sortArrayBy orders array elements (objects) by the given key's value.
+// Non-object elements keep relative order at the end.
+func sortArrayBy(arr []any, key string) []any {
+	type item struct {
+		idx int
+		val any
+		obj bool
+	}
+	items := make([]item, len(arr))
+	for i, el := range arr {
+		if m, ok := el.(map[string]any); ok {
+			items[i] = item{idx: i, val: m[key], obj: true}
+		} else {
+			items[i] = item{idx: i, val: nil, obj: false}
+		}
+	}
+	// Stable sort: objects by key value, non-objects after, original order preserved.
+	out := make([]any, 0, len(arr))
+	objs := make([]any, 0, len(arr))
+	// Use sort.SliceStable on indices.
+	idxs := make([]int, len(arr))
+	for i := range idxs {
+		idxs[i] = i
+	}
+	less := func(a, b int) bool {
+		ia, ib := items[a], items[b]
+		if ia.obj != ib.obj {
+			return ia.obj // objects first
+		}
+		if !ia.obj {
+			return false
+		}
+		return lessAny(ia.val, ib.val)
+	}
+	// insertion sort stable via sort.SliceStable
+	for i := 1; i < len(idxs); i++ {
+		for j := i; j > 0 && less(idxs[j], idxs[j-1]); j-- {
+			idxs[j], idxs[j-1] = idxs[j-1], idxs[j]
+		}
+	}
+	_ = objs
+	_ = out
+	sorted := make([]any, len(arr))
+	for i, ix := range idxs {
+		sorted[i] = arr[ix]
+	}
+	return sorted
+}
+
+func lessAny(a, b any) bool {
+	af, aok := toFloat(a)
+	bf, bok := toFloat(b)
+	if aok && bok {
+		return af < bf
+	}
+	return fmt.Sprintf("%v", a) < fmt.Sprintf("%v", b)
+}
+
+func toFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case string:
+		return 0, false
+	default:
+		return 0, false
+	}
+}

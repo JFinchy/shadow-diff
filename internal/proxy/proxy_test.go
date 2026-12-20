@@ -4,12 +4,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
+	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
 func testConfig(primary, shadow string) *config.Config {
@@ -24,7 +28,7 @@ func testConfig(primary, shadow string) *config.Config {
 			MaxConcurrentShadow: 8,
 		},
 		Diff:   config.Diff{FloatTolerance: 0.001},
-		Output: config.Output{JSONLPath: "./mismatches.jsonl"},
+		Output: config.Output{JSONLPath: filepath.Join(os.TempDir(), "shadow-diff-test.jsonl")},
 	}
 }
 
@@ -225,4 +229,115 @@ func maxDuration(ds []time.Duration) time.Duration {
 		}
 	}
 	return m
+}
+
+// TestPIINeverAppearsInJSONL is the P2.2 AC: raw email/PII never appears in
+// emitted JSONL even when values differ across primary/shadow.
+func TestPIINeverAppearsInJSONL(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "mismatches.jsonl")
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"customer":{"email":"alice@example.com","name":"Alice"},"total":10}`)
+	}))
+	defer primary.Close()
+
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"customer":{"email":"bob@example.com","name":"Bob"},"total":11}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Output.JSONLPath = jsonlPath
+	cfg.Diff.PIIPaths = []string{"$.customer.email"}
+
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(srv)
+	defer proxySrv.Close()
+
+	resp, err := http.Get(proxySrv.URL + "/customers/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "alice@example.com") {
+		t.Fatalf("primary response should still contain raw PII for the client: %s", body)
+	}
+
+	// Wait for async shadow diff + JSONL write.
+	deadline := time.Now().Add(3 * time.Second)
+	var data []byte
+	for time.Now().Before(deadline) {
+		data, err = os.ReadFile(jsonlPath)
+		if err == nil && len(data) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(data) == 0 {
+		t.Fatal("expected JSONL output")
+	}
+	text := string(data)
+	if strings.Contains(text, "alice@example.com") || strings.Contains(text, "bob@example.com") {
+		t.Fatalf("raw PII leaked into JSONL: %s", text)
+	}
+	if !strings.Contains(text, "sha256:") {
+		t.Fatalf("expected hashed email in JSONL: %s", text)
+	}
+	if !strings.Contains(text, `"path":"$.customer.email"`) {
+		t.Fatalf("expected mismatch path: %s", text)
+	}
+	// total mismatch also recorded
+	if !strings.Contains(text, "$.total") {
+		t.Fatalf("expected total mismatch: %s", text)
+	}
+	srv.Close()
+	proxySrv.Close()
+	_ = telemetry.CounterMismatch
+}
+
+// TestCloseUnderTraffic ensures Enqueue/Close never panic (review critical #1).
+func TestCloseUnderTraffic(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * time.Millisecond)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Output.JSONLPath = filepath.Join(t.TempDir(), "close.jsonl")
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(srv)
+	defer proxySrv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get(proxySrv.URL + "/x")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	// Close while requests are in flight.
+	time.Sleep(2 * time.Millisecond)
+	srv.Close()
+	srv.Close() // idempotent
+	wg.Wait()
 }

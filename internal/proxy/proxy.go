@@ -2,15 +2,20 @@ package proxy
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
+	"github.com/your-org/shadow-diff/internal/diff"
 	"github.com/your-org/shadow-diff/internal/safety"
+	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
 // Server is the shadow-diff reverse proxy: the primary path is synchronous
@@ -25,6 +30,10 @@ type Server struct {
 	log          *slog.Logger
 	dryRunHeader string
 	allowMut     bool
+	diffOpts     diff.Options
+	jsonl        *telemetry.JSONLWriter
+	metrics      *telemetry.Metrics
+	requestID    atomic.Uint64
 }
 
 // New builds a Server from validated config.
@@ -37,6 +46,12 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	shadowBase, err := url.Parse(cfg.ShadowURL)
+	if err != nil {
+		return nil, err
+	}
+
+	// Open telemetry sinks before starting workers so failures don't leak goroutines.
+	jsonl, err := telemetry.OpenJSONL(cfg.Output.JSONLPath)
 	if err != nil {
 		return nil, err
 	}
@@ -57,10 +72,11 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 			IdleConnTimeout:     30 * time.Second,
 		},
 	})
+	pool.maxBody = cfg.Safety.MaxBodyBytes
 	pool.onSuccess = breaker.RecordSuccess
 	pool.onFailure = breaker.RecordFailure
 
-	return &Server{
+	s := &Server{
 		cfg:          cfg,
 		primary:      proxy,
 		shadowBase:   shadowBase,
@@ -70,25 +86,53 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 		log:          log,
 		dryRunHeader: cfg.Safety.DryRunHeader,
 		allowMut:     cfg.Safety.AllowMutations,
-	}, nil
+		jsonl:        jsonl,
+		metrics:      telemetry.NewMetrics(),
+		diffOpts: diff.Options{
+			IgnorePaths:    cfg.Diff.IgnorePaths,
+			SortBy:         cfg.Diff.SortBy,
+			FloatTolerance: cfg.Diff.FloatTolerance,
+			PIIPaths:       cfg.Diff.PIIPaths,
+			HashPII:        diff.HasherFromPaths(cfg.Diff.PIIPaths),
+		},
+	}
+	pool.onResult = s.emitResult
+	return s, nil
 }
 
-// ServeHTTP tees the primary response, then enqueues an async shadow job.
+// ServeHTTP serves the primary path and, when eligible, enqueues async shadow work.
+// Ineligible requests stream straight through with no body buffering and no tee.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	maxBody := s.cfg.Safety.MaxBodyBytes
+	method := strings.ToUpper(r.Method)
+	readOnly := method == http.MethodGet || method == http.MethodHead
 
-	// Snapshot the request body once (bounded) so primary and shadow can both read it.
+	// Fail-closed fast path: non-GET/HEAD can never be shadowed unless both
+	// allow_mutations and dry_run_header are configured. Stream without capture.
+	if !readOnly && (!s.allowMut || s.dryRunHeader == "") {
+		s.primary.ServeHTTP(w, r)
+		return
+	}
+
 	var reqBody []byte
-	if r.Body != nil && r.ContentLength != 0 {
+	skipShadow := false
+	oversized := false
+
+	// Buffer request body only when a shadow is plausibly eligible.
+	// ContentLength == 0 → nothing to read; -1 (chunked) and >0 need a read.
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 		buf, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-		if err != nil {
+		switch {
+		case err != nil:
+			// Partial read: reattach buffered prefix + remaining stream so the
+			// primary still receives the full body; never shadow a torn body.
 			s.log.Warn("request body read failed; serving primary without shadow", "err", err)
-		} else if int64(len(buf)) > maxBody {
-			// Oversized for shadow: reattach buffered prefix + unread remainder
-			// so primary still sees the full body; skip shadow below.
-			reqBody = nil
 			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
-		} else {
+			skipShadow = true
+		case int64(len(buf)) > maxBody:
+			oversized = true
+			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
+		default:
 			reqBody = buf
 			r.Body = io.NopCloser(bytes.NewReader(buf))
 			r.ContentLength = int64(len(buf))
@@ -98,25 +142,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if skipShadow {
+		s.primary.ServeHTTP(w, r)
+		return
+	}
+	if oversized {
+		s.metrics.Inc(telemetry.CounterSkippedOversized, 1)
+		s.primary.ServeHTTP(w, r)
+		return
+	}
+
+	// Eligibility (method already OK for mutations path; includes GraphQL,
+	// sampling, circuit breaker). If not shadowing, skip the tee entirely.
+	if ok, reason := s.guard.ShouldShadow(r, reqBody); !ok {
+		if reason != safety.ReasonNotSampled && reason != safety.ReasonCircuitOpen {
+			s.log.Debug("shadow skipped", "reason", reason, "method", r.Method, "path", r.URL.Path)
+		}
+		s.primary.ServeHTTP(w, r)
+		return
+	}
+
 	tee := newCappedTeeWriter(w, int(maxBody))
 	s.primary.ServeHTTP(tee, r)
 	prim := tee.snapshot()
 	if prim == nil {
-		return
-	}
-
-	// Fail-closed: never shadow oversized request captures.
-	if reqBody == nil && r.ContentLength > maxBody {
-		releaseCapture(prim)
-		return
-	}
-
-	// Read-only guard + sampler + circuit breaker (must not affect primary).
-	if ok, reason := s.guard.ShouldShadow(r, reqBody); !ok {
-		releaseCapture(prim)
-		if reason != safety.ReasonNotSampled && reason != safety.ReasonCircuitOpen {
-			s.log.Debug("shadow skipped", "reason", reason, "method", r.Method, "path", r.URL.Path)
-		}
 		return
 	}
 
@@ -130,11 +179,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		shadowReq.Header.Set(s.dryRunHeader, "true")
 	}
 
+	rid := fmt.Sprintf("%d", s.requestID.Add(1))
+	if v := r.Header.Get("X-Request-Id"); v != "" && len(v) <= 128 {
+		rid = v
+	}
+
 	s.pool.Enqueue(&shadowJob{
 		req:        shadowReq,
 		body:       reqBody,
 		prim:       prim,
 		enqueuedAt: time.Now(),
+		requestID:  rid,
+		method:     r.Method,
+		path:       r.URL.Path,
 	})
 }
 
@@ -155,13 +212,66 @@ func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request
 	return req, nil
 }
 
-// Close shuts down the shadow worker pool.
+// Close waits for in-flight shadow dispatches, then closes the JSONL writer.
 func (s *Server) Close() {
-	s.pool.Close()
+	s.pool.Wait()
+	if s.jsonl != nil {
+		_ = s.jsonl.Close()
+	}
 }
 
 // Breaker exposes the shadow circuit breaker (tests/metrics).
 func (s *Server) Breaker() *safety.Breaker { return s.breaker }
+
+// Metrics exposes counters (tests/OTel bridge).
+func (s *Server) Metrics() *telemetry.Metrics { return s.metrics }
+
+// emitResult compares primary/shadow and writes JSONL + counters (async worker).
+func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte, shadowErr error) {
+	prim := job.prim
+	if prim == nil {
+		return
+	}
+	if shadowErr != nil || shadowStatus == 0 {
+		return // transport failure already fed the breaker; no body to diff
+	}
+
+	mismatches, err := diff.Compare(prim.Body, shadowBody, s.diffOpts)
+	if err != nil {
+		mismatches = []diff.Mismatch{{
+			Path:       job.path,
+			Kind:       diff.KindTypeDiff,
+			PrimaryVal: "unparseable",
+			ShadowVal:  "unparseable",
+		}}
+	}
+	if len(mismatches) == 0 {
+		return
+	}
+
+	s.metrics.Inc(telemetry.CounterMismatch, 1)
+	latency := time.Since(job.enqueuedAt).Milliseconds()
+	result := &telemetry.DiffResult{
+		RequestID:      job.requestID,
+		Method:         job.method,
+		Path:           job.path,
+		PrimaryStatus:  prim.Status,
+		ShadowStatus:   shadowStatus,
+		LatencyDeltaMS: latency,
+		Mismatches:     mismatchesToAny(mismatches),
+	}
+	if err := s.jsonl.Write(result); err != nil {
+		s.log.Error("jsonl write failed", "err", err)
+	}
+}
+
+func mismatchesToAny(in []diff.Mismatch) []any {
+	out := make([]any, len(in))
+	for i, m := range in {
+		out[i] = m
+	}
+	return out
+}
 
 func singleJoiningSlash(a, b string) string {
 	aslash := len(a) > 0 && a[len(a)-1] == '/'

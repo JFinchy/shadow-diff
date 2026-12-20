@@ -109,27 +109,56 @@ func (g *StaticGuard) DryRunHeader() string { return g.dryRunHeader }
 
 // isGraphQLMutation reports whether the request body is a GraphQL mutation.
 // Unparseable bodies are not treated as mutations (method guard still blocks
-// non-GET/HEAD by default).
+// non-GET/HEAD by default). When operationName selects a mutation — or cannot
+// be resolved against a document that contains mutations — fails closed.
 func isGraphQLMutation(contentType string, body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
-	if contentType != "" && !strings.Contains(contentType, "json") {
+	ct := strings.ToLower(contentType)
+	if ct != "" && !strings.Contains(ct, "json") && !strings.Contains(ct, "graphql") {
 		return false
 	}
+
+	// application/graphql (and similar): the body is the query document itself.
+	if strings.Contains(ct, "graphql") && !strings.Contains(ct, "json") {
+		return selectedOperationKind(string(body), "") == "mutation"
+	}
+
 	var payload struct {
-		Query string `json:"query"`
+		Query         string `json:"query"`
+		OperationName string `json:"operationName"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return false
 	}
-	return firstOperationKind(payload.Query) == "mutation"
+	return selectedOperationKind(payload.Query, payload.OperationName) == "mutation"
 }
 
-// firstOperationKind returns the first top-level GraphQL operation type by
-// position in the document (query before a later mutation, etc.).
-func firstOperationKind(query string) string {
-	q := strings.TrimSpace(query)
+// selectedOperationKind resolves which operation runs: named operation when
+// operationName is set, otherwise the first top-level operation.
+func selectedOperationKind(query, operationName string) string {
+	q := stripLeadingComments(strings.TrimSpace(query))
+	if q == "" {
+		return ""
+	}
+	if operationName != "" {
+		for _, kind := range []string{"mutation", "query", "subscription"} {
+			if indexNamedOperation(q, kind, operationName) >= 0 {
+				return kind
+			}
+		}
+		// Fail closed: named op not found — if the document contains any
+		// mutation, treat as mutation (ADR-002).
+		if firstOperationKind(q) == "mutation" || documentContainsMutation(q) {
+			return "mutation"
+		}
+		return firstOperationKind(q)
+	}
+	return firstOperationKind(q)
+}
+
+func stripLeadingComments(q string) string {
 	for strings.HasPrefix(q, "#") {
 		nl := strings.IndexByte(q, '\n')
 		if nl < 0 {
@@ -137,6 +166,47 @@ func firstOperationKind(query string) string {
 		}
 		q = strings.TrimSpace(q[nl+1:])
 	}
+	return q
+}
+
+// documentContainsMutation reports whether any mutation operation exists.
+func documentContainsMutation(q string) bool {
+	return indexOperationKeyword(q, "mutation") >= 0
+}
+
+// indexNamedOperation finds `kind Name` at a top-level position, else -1.
+func indexNamedOperation(q, kind, name string) int {
+	start := 0
+	for {
+		i := indexOperationKeyword(q[start:], kind)
+		if i < 0 {
+			return -1
+		}
+		i += start
+		rest := q[i+len(kind):]
+		rest = strings.TrimLeft(rest, " \t\r\n(")
+		if strings.HasPrefix(rest, name) {
+			end := len(name)
+			if len(rest) > end {
+				next := rest[end]
+				if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '(' || next == '{' || next == ':' {
+					return i
+				}
+			} else {
+				return i
+			}
+		}
+		start = i + len(kind)
+		if start >= len(q) {
+			return -1
+		}
+	}
+}
+
+// firstOperationKind returns the first top-level GraphQL operation type by
+// position in the document (query before a later mutation, etc.).
+func firstOperationKind(query string) string {
+	q := stripLeadingComments(strings.TrimSpace(query))
 	bestIdx := -1
 	bestKind := ""
 	for _, kind := range []string{"mutation", "query", "subscription"} {

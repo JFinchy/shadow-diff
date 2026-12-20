@@ -192,3 +192,24 @@ func TestParseMissingFile(t *testing.T) {
 		t.Errorf("error = %v, want read config", err)
 	}
 }
+
+func TestConfigUpperBounds(t *testing.T) {
+	_, err := Parse([]byte(`
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+safety:
+  max_concurrent_shadow: 1000000
+`))
+	if err == nil || !strings.Contains(err.Error(), "max_concurrent_shadow") {
+		t.Fatalf("want max_concurrent_shadow cap error, got %v", err)
+	}
+	_, err = Parse([]byte(`
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+safety:
+  max_body_bytes: 999999999999
+`))
+	if err == nil || !strings.Contains(err.Error(), "max_body_bytes") {
+		t.Fatalf("want max_body_bytes cap error, got %v", err)
+	}
+}

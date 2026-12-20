@@ -19,6 +19,11 @@ const (
 	DefaultMaxConcurrentShadow = 64
 	DefaultFloatTolerance      = 0.001
 	DefaultJSONLPath           = "./mismatches.jsonl"
+
+	// Hard caps (ADR-003 bounded memory / no unbounded goroutines).
+	MaxBodyBytesCap        = 10 * 1024 * 1024 // 10MB
+	MaxConcurrentShadowCap = 4096
+	MaxSampleRate          = 1.0
 )
 
 // Config is the root shadow-diff configuration.
@@ -116,8 +121,14 @@ func (c *Config) Validate() error {
 	if c.Safety.MaxBodyBytes <= 0 {
 		return fmt.Errorf("safety.max_body_bytes: must be > 0, got %d", c.Safety.MaxBodyBytes)
 	}
+	if c.Safety.MaxBodyBytes > MaxBodyBytesCap {
+		return fmt.Errorf("safety.max_body_bytes: must be <= %d, got %d", MaxBodyBytesCap, c.Safety.MaxBodyBytes)
+	}
 	if c.Safety.MaxConcurrentShadow <= 0 {
 		return fmt.Errorf("safety.max_concurrent_shadow: must be > 0, got %d", c.Safety.MaxConcurrentShadow)
+	}
+	if c.Safety.MaxConcurrentShadow > MaxConcurrentShadowCap {
+		return fmt.Errorf("safety.max_concurrent_shadow: must be <= %d, got %d", MaxConcurrentShadowCap, c.Safety.MaxConcurrentShadow)
 	}
 	if c.Safety.AllowMutations && c.Safety.DryRunHeader == "" {
 		return fmt.Errorf("safety.dry_run_header: required when safety.allow_mutations is true")

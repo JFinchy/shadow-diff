@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -15,6 +16,9 @@ type shadowJob struct {
 	body       []byte // bounded request body snapshot; nil if none
 	prim       *capture
 	enqueuedAt time.Time
+	requestID  string
+	method     string
+	path       string
 }
 
 // Pool is a fixed-size worker pool that dispatches shadow requests without
@@ -24,9 +28,13 @@ type Pool struct {
 	client  *http.Client
 	timeout time.Duration
 	done    chan struct{}
+	close   sync.Once
+	wg      sync.WaitGroup
 
 	onSuccess func()
 	onFailure func()
+	onResult  func(job *shadowJob, status int, body []byte, err error)
+	maxBody   int64
 
 	dropped atomic.Uint64
 	sent    atomic.Uint64
@@ -54,18 +62,31 @@ func NewPool(size int, timeout time.Duration, client *http.Client) *Pool {
 		client:    client,
 		timeout:   timeout,
 		done:      make(chan struct{}),
+		maxBody:   512 * 1024,
 		onSuccess: func() {},
 		onFailure: func() {},
+		onResult:  func(*shadowJob, int, []byte, error) {},
 	}
 	for i := 0; i < size; i++ {
+		p.wg.Add(1)
 		go p.worker()
 	}
 	return p
 }
 
-// Enqueue never blocks: if the pool is saturated the job is dropped.
+// Enqueue never blocks: if the pool is saturated or closed the job is dropped.
+// Never sends on a closed channel — selects on done first.
 func (p *Pool) Enqueue(job *shadowJob) bool {
 	select {
+	case <-p.done:
+		p.dropped.Add(1)
+		return false
+	default:
+	}
+	select {
+	case <-p.done:
+		p.dropped.Add(1)
+		return false
 	case p.jobs <- job:
 		p.sent.Add(1)
 		return true
@@ -75,20 +96,44 @@ func (p *Pool) Enqueue(job *shadowJob) bool {
 	}
 }
 
-// Close stops accepting jobs and lets in-flight workers exit.
+// Close stops accepting jobs, waits for in-flight dispatches, and is idempotent.
 func (p *Pool) Close() {
-	close(p.done)
-	close(p.jobs)
+	p.close.Do(func() {
+		close(p.done)
+	})
+	p.Wait()
+}
+
+// Wait blocks until all workers have exited and abandoned jobs are released.
+func (p *Pool) Wait() {
+	p.close.Do(func() {
+		close(p.done)
+	})
+	p.wg.Wait()
+	// Drain any jobs left in the channel after workers exited.
+	for {
+		select {
+		case job := <-p.jobs:
+			releaseCapture(job.prim)
+		default:
+			return
+		}
+	}
 }
 
 func (p *Pool) worker() {
+	defer p.wg.Done()
 	for {
 		select {
 		case <-p.done:
 			return
-		case job, ok := <-p.jobs:
-			if !ok {
-				return
+		case job := <-p.jobs:
+			// Drain remaining jobs quickly after close so captures release.
+			select {
+			case <-p.done:
+				releaseCapture(job.prim)
+				continue
+			default:
 			}
 			p.dispatch(job)
 		}
@@ -118,15 +163,18 @@ func (p *Pool) dispatch(job *shadowJob) {
 	if err != nil {
 		p.failed.Add(1)
 		p.onFailure()
+		p.onResult(job, 0, nil, err)
 		return
 	}
 	defer resp.Body.Close()
-	// Discard bounded body so connections can be reused; diffing lands in Phase 2.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	// Bounded capture of the shadow body for structural diff.
+	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody))
 	if resp.StatusCode >= 500 {
 		p.failed.Add(1)
 		p.onFailure()
+		p.onResult(job, resp.StatusCode, shadowBody, nil)
 		return
 	}
 	p.onSuccess()
+	p.onResult(job, resp.StatusCode, shadowBody, nil)
 }

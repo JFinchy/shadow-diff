@@ -222,3 +222,31 @@ func TestFirstOperationKind(t *testing.T) {
 		}
 	}
 }
+
+func TestOperationNameSelectsMutation(t *testing.T) {
+	// Document starts with query A but operationName selects mutation B.
+	body := `{"query":"query A { me { id } } mutation B { deleteAll }","operationName":"B"}`
+	if !isGraphQLMutation("application/json", []byte(body)) {
+		t.Fatal("operationName=B should classify as mutation")
+	}
+	body = `{"query":"query A { me { id } } mutation B { deleteAll }","operationName":"A"}`
+	if isGraphQLMutation("application/json", []byte(body)) {
+		t.Fatal("operationName=A should classify as query")
+	}
+}
+
+func TestApplicationGraphQLContentType(t *testing.T) {
+	if !isGraphQLMutation("application/graphql", []byte(`mutation { x }`)) {
+		t.Fatal("application/graphql mutation not detected")
+	}
+	if isGraphQLMutation("application/graphql", []byte(`query { x }`)) {
+		t.Fatal("application/graphql query misclassified")
+	}
+}
+
+func TestUnknownOperationNameFailsClosed(t *testing.T) {
+	body := `{"query":"query A { me { id } } mutation B { deleteAll }","operationName":"Nope"}`
+	if !isGraphQLMutation("application/json", []byte(body)) {
+		t.Fatal("unresolvable name against mutation doc must fail closed")
+	}
+}
