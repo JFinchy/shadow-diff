@@ -10,7 +10,7 @@
 - [x] **P2.2 — Edge PII Hashing & OTel/JSONL Telemetry:** Implement SHA-256 hashing for `pii_paths`, JSONL mismatch writer, and OpenTelemetry counters (`shadow.diff.mismatch`, `shadow.skipped.oversized`). *AC: Integration test verifies raw email/PII never appears in emitted JSONL.*
 
 ## Phase 3: Auto-Denoiser CLI (The Wedge)
-- [ ] **P3.1 — Mismatch Clusterer & YAML Generator:** Implement `shadow-diff denoise <mismatches.jsonl>` detecting RFC3339 timestamps, UUIDs, and unsorted arrays to output a suggested YAML normalizer block. *AC: Fixture test with 100 noisy mismatches generates exact expected YAML rules.*
+- [x] **P3.1 — Mismatch Clusterer & YAML Generator:** Implement `shadow-diff denoise <mismatches.jsonl>` detecting RFC3339 timestamps, UUIDs, and unsorted arrays to output a suggested YAML normalizer block. *AC: Fixture test with 100 noisy mismatches generates exact expected YAML rules.*
 
 ## Phase 4: Release
-- [ ] **P4.1 — End-to-End Integration Suite & GoReleaser:** Add full proxy-to-denoise integration test against local `httptest` billing servers and configure `.goreleaser.yaml` for Linux/macOS binaries. *AC: `go test -race ./...` and `goreleaser build --snapshot --clean` pass.*
+- [x] **P4.1 — End-to-End Integration Suite & GoReleaser:** Add full proxy-to-denoise integration test against local `httptest` billing servers and configure `.goreleaser.yaml` for Linux/macOS binaries. *AC: `go test -race ./...` and `goreleaser build --snapshot --clean` pass.*

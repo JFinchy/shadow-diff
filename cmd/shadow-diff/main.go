@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
+	"github.com/your-org/shadow-diff/internal/denoise"
 	"github.com/your-org/shadow-diff/internal/proxy"
 )
 
@@ -72,6 +73,8 @@ func runProxy(args []string) int {
 func runDenoise(args []string) int {
 	fs := flag.NewFlagSet("denoise", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	minRatio := fs.Float64("min-ratio", denoise.DefaultMinRatio, "minimum noise ratio to emit a rule")
+	minCount := fs.Int("min-count", denoise.DefaultMinCount, "minimum observations at a path to emit a rule")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
 	}
@@ -79,9 +82,13 @@ func runDenoise(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: shadow-diff denoise <mismatches.jsonl>")
 		return exitConfig
 	}
-	// Phase 3 implements the clusterer; keep the CLI surface stable.
-	fmt.Fprintln(os.Stderr, "denoise: not implemented yet (Phase 3)")
-	return exitError
+	res, err := denoise.AnalyzeFile(fs.Arg(0), *minRatio, *minCount)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "denoise error: %v\n", err)
+		return exitError
+	}
+	fmt.Print(res.YAML())
+	return exitOK
 }
 
 func serve(cfg *config.Config) error {
