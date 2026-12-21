@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 )
 
@@ -87,13 +88,33 @@ func normalize(v any, opts Options, path string) any {
 		for i, child := range node {
 			out[i] = normalize(child, opts, fmt.Sprintf("%s[%d]", path, i))
 		}
-		if key, ok := opts.SortBy[path]; ok {
+		if key, ok := sortKeyFor(opts, path); ok {
 			out = sortArrayBy(out, key)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+// sortKeyFor resolves a sort_by key for a concrete array path, also trying
+// the generalized [*] form so denoise-emitted rules apply to every index.
+func sortKeyFor(opts Options, path string) (string, bool) {
+	if key, ok := opts.SortBy[path]; ok {
+		return key, true
+	}
+	if g := generalizeArrayIndices(path); g != path {
+		if key, ok := opts.SortBy[g]; ok {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+var concreteIndexRe = regexp.MustCompile(`\[\d+\]`)
+
+func generalizeArrayIndices(p string) string {
+	return concreteIndexRe.ReplaceAllString(p, "[*]")
 }
 
 func diffValues(path string, p, s any, opts Options, hash func(string, any) any, out *[]Mismatch) {

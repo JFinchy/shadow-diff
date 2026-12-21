@@ -217,3 +217,33 @@ func TestCompareUsesPathAwareHasherByDefault(t *testing.T) {
 		t.Fatalf("non-PII name should stay raw: %s", raw)
 	}
 }
+
+func TestWildcardPIIAncestorArrayElement(t *testing.T) {
+	// missing whole items[0] must hash when pii is $.items[*].email
+	opts := Options{PIIPaths: []string{"$.items[*].email"}}
+	got := compare(t,
+		`{"items":[{"email":"a@b.com","n":1}]}`,
+		`{"items":[]}`,
+		opts,
+	)
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	raw, _ := json.Marshal(got)
+	if strings.Contains(string(raw), "a@b.com") {
+		t.Fatalf("wildcard ancestor leaked PII: %s", raw)
+	}
+	if !strings.Contains(fmt.Sprintf("%v", got[0].PrimaryVal), "sha256:") {
+		t.Fatalf("not hashed: %v", got[0].PrimaryVal)
+	}
+}
+
+func TestSortByWildcardKeyApplies(t *testing.T) {
+	p := `{"orders":[{"items":[{"id":"b"},{"id":"a"}]}]}`
+	s := `{"orders":[{"items":[{"id":"a"},{"id":"b"}]}]}`
+	opts := Options{SortBy: map[string]string{"$.orders[*].items": "id"}}
+	got := compare(t, p, s, opts)
+	if len(got) != 0 {
+		t.Fatalf("wildcard sort_by key should normalize nested arrays, got %+v", got)
+	}
+}

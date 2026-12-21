@@ -48,8 +48,6 @@ func HasherFromPaths(piiPaths []string) func(path string, val any) any {
 }
 
 // coversPII reports whether a mismatch at path must be redacted given piiPaths.
-// True when path matches a pattern, is an ancestor of one, or is a descendant
-// of a non-leaf pattern (subtree protection).
 func coversPII(path string, piiPaths []string) bool {
 	pathSegs := splitPath(path)
 	for _, p := range piiPaths {
@@ -58,30 +56,45 @@ func coversPII(path string, piiPaths []string) bool {
 			return true
 		}
 		pSegs := splitPath(p)
-		// path is a strict ancestor of the PII pattern (emit on parent key).
-		if len(pathSegs) <= len(pSegs) && segPrefixMatch(pathSegs, pSegs) {
-			return true
-		}
-		// PII pattern is an ancestor/subtree of path (config names a parent).
-		if len(pSegs) <= len(pathSegs) && segPrefixMatch(pSegs, pathSegs) {
+		// Ancestor relationship either way: one path is a segment-prefix of the
+		// other, with wildcards interpreted on the pii_path side only.
+		if ancestorRelated(pathSegs, pSegs) {
 			return true
 		}
 	}
 	return false
 }
 
-// segPrefixMatch reports whether pat is a segment-wise prefix of concrete
-// (pat may contain wildcards; concrete segments are matched against them).
-func segPrefixMatch(pat, concrete []string) bool {
-	if len(pat) > len(concrete) {
-		return false
-	}
-	for i := range pat {
-		// Wildcards live on the pattern side (pat[i]); also accept reverse
-		// when both are concrete and equal.
-		if !segMatch(concrete[i], pat[i]) && pat[i] != concrete[i] {
-			return false
+// ancestorRelated reports whether pathSegs and patternSegs form an ancestor /
+// descendant pair (either is a prefix of the other). Wildcards in patternSegs
+// match concrete segments of pathSegs; pathSegs never contains wildcards.
+func ancestorRelated(pathSegs, patternSegs []string) bool {
+	// path is ancestor of (or equal to) the pattern: pathSegs prefixes patternSegs.
+	if len(pathSegs) <= len(patternSegs) {
+		ok := true
+		for i := range pathSegs {
+			// pattern side may be [*] / *; path side is concrete.
+			if !segMatch(pathSegs[i], patternSegs[i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
 		}
 	}
-	return true
+	// Pattern is ancestor of path (config names a parent subtree).
+	if len(patternSegs) <= len(pathSegs) {
+		ok := true
+		for i := range patternSegs {
+			if !segMatch(pathSegs[i], patternSegs[i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
 }
