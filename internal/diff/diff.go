@@ -254,20 +254,84 @@ func pathMatches(path, pattern string) bool {
 	if pattern == path {
 		return true
 	}
-	if strings.HasSuffix(pattern, ".*") {
-		prefix := strings.TrimSuffix(pattern, ".*")
-		// prefix matches path or an ancestor of path's children under prefix
-		if path == prefix {
-			return true
-		}
-		if strings.HasPrefix(path, prefix+".") || strings.HasPrefix(path, prefix+"[") {
-			return true
-		}
-	}
 	if pattern == "$" {
 		return true
 	}
-	return false
+	// Segment-wise match supporting [*] (any index) and trailing .* (subtree).
+	return matchSegments(splitPath(path), splitPath(pattern))
+}
+
+func splitPath(p string) []string {
+	// "$.a[0].b" → ["$", "a", "[0]", "b"]
+	var segs []string
+	cur := strings.Builder{}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch c {
+		case '.':
+			if cur.Len() > 0 {
+				segs = append(segs, cur.String())
+				cur.Reset()
+			}
+		case '[':
+			if cur.Len() > 0 {
+				segs = append(segs, cur.String())
+				cur.Reset()
+			}
+			cur.WriteByte(c)
+			for i+1 < len(p) && p[i+1] != ']' && p[i+1] != '.' {
+				i++
+				cur.WriteByte(p[i])
+			}
+			if i+1 < len(p) && p[i+1] == ']' {
+				i++
+				cur.WriteByte(']')
+			}
+			segs = append(segs, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() > 0 {
+		segs = append(segs, cur.String())
+	}
+	return segs
+}
+
+func matchSegments(path, pattern []string) bool {
+	// Trailing .* in pattern: match path prefix as subtree.
+	if len(pattern) > 0 && pattern[len(pattern)-1] == ".*" {
+		pattern = pattern[:len(pattern)-1]
+		if len(path) < len(pattern) {
+			return false
+		}
+		for i := range pattern {
+			if !segMatch(path[i], pattern[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(path) != len(pattern) {
+		return false
+	}
+	for i := range pattern {
+		if !segMatch(path[i], pattern[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func segMatch(pathSeg, patSeg string) bool {
+	if patSeg == "[*]" {
+		return strings.HasPrefix(pathSeg, "[") && strings.HasSuffix(pathSeg, "]")
+	}
+	if patSeg == "*" {
+		return true
+	}
+	return pathSeg == patSeg
 }
 
 // sortArrayBy orders array elements (objects) by the given key's value.

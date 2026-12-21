@@ -168,6 +168,8 @@ func (p *Pool) dispatch(job *shadowJob) {
 	defer resp.Body.Close()
 	// Bounded capture of the shadow body for structural diff.
 	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody))
+	// Accept-Encoding: identity is advisory — decode if the upstream gzip'd anyway.
+	shadowBody = decodeByContentEncoding(shadowBody, resp.Header.Get("Content-Encoding"))
 	if resp.StatusCode >= 500 {
 		p.failed.Add(1)
 		p.onFailure()

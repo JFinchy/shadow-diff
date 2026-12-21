@@ -9,12 +9,12 @@ import (
 	"testing"
 )
 
-// buildFixture writes 100 noisy mismatch records and returns the file path.
+// buildFixture writes a 100-line mismatch log and returns the file path.
 //
-// Composition:
-//   - 40× RFC3339 timestamp at $.invoice.updated_at
-//   - 40× UUIDv4 at $.meta.trace_id
-//   - 20× unsorted line_items at $.line_items (sku key)
+// Composition (100 JSONL records / 120 mismatches):
+//   - 40× RFC3339 timestamp at $.invoice.updated_at (one mismatch per line)
+//   - 40× UUIDv4 at $.meta.trace_id (one mismatch per line)
+//   - 20× unsorted line_items — both indices in the SAME record (as the proxy emits)
 func buildFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,15 +25,18 @@ func buildFixture(t *testing.T) string {
 	}
 	defer f.Close()
 
-	write := func(m map[string]any) {
+	writeRec := func(mismatches []any) {
 		rec := map[string]any{
 			"request_id": "r",
 			"method":     "GET",
 			"path":       "/invoices/1",
-			"mismatches": []any{m},
+			"mismatches": mismatches,
 		}
 		b, _ := json.Marshal(rec)
 		fmt.Fprintln(f, string(b))
+	}
+	write := func(m map[string]any) {
+		writeRec([]any{m})
 	}
 
 	// 40 timestamp mismatches
@@ -54,28 +57,30 @@ func buildFixture(t *testing.T) string {
 			"shadow_val":  fmt.Sprintf("aaaaaaaa-bbbb-4ccc-8ddd-%012x", i+1000),
 		})
 	}
-	// 20 array-order observations: two-element permutation of line items
+	// 20 records, each with BOTH indices of a two-element permutation
+	// (matches how the proxy emits one DiffResult per request).
 	for i := 0; i < 20; i++ {
 		a := map[string]any{"sku": "SKU-A", "qty": float64(1)}
 		b := map[string]any{"sku": "SKU-B", "qty": float64(2)}
-		// Alternate which index holds which item so both indices show value_diff.
 		var p0, p1, s0, s1 any
 		if i%2 == 0 {
 			p0, p1, s0, s1 = a, b, b, a
 		} else {
 			p0, p1, s0, s1 = b, a, a, b
 		}
-		write(map[string]any{
-			"path":        "$.line_items[0]",
-			"kind":        "value_diff",
-			"primary_val": p0,
-			"shadow_val":  s0,
-		})
-		write(map[string]any{
-			"path":        "$.line_items[1]",
-			"kind":        "value_diff",
-			"primary_val": p1,
-			"shadow_val":  s1,
+		writeRec([]any{
+			map[string]any{
+				"path":        "$.line_items[0]",
+				"kind":        "value_diff",
+				"primary_val": p0,
+				"shadow_val":  s0,
+			},
+			map[string]any{
+				"path":        "$.line_items[1]",
+				"kind":        "value_diff",
+				"primary_val": p1,
+				"shadow_val":  s1,
+			},
 		})
 	}
 	return path
@@ -87,18 +92,21 @@ func TestDenoiseFixtureExactYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Records != 120 {
-		t.Fatalf("records = %d, want 120 (40 ts + 40 uuid + 40 array)", res.Records)
+	if res.Records != 100 {
+		t.Fatalf("records = %d, want 100 (40 ts + 40 uuid + 20 array)", res.Records)
+	}
+	if res.Mismatches != 120 {
+		t.Fatalf("mismatches = %d, want 120", res.Mismatches)
 	}
 
 	got := res.YAML()
-	want := `# Suggested normalizer rules (analyzed 120 mismatches in 120 records):
+	want := `# Suggested normalizer rules (analyzed 120 mismatches in 100 records):
 diff:
   ignore_paths:
     - "$.invoice.updated_at" # 100% RFC3339 timestamp variance (40/40)
     - "$.meta.trace_id" # 100% UUID variance (40/40)
   sort_by:
-    "$.line_items": "sku" # 100% identical elements in different order (2/2)
+    "$.line_items": "sku" # 100% identical elements in different order (40/40)
 `
 	if got != want {
 		t.Errorf("YAML mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)
@@ -152,5 +160,21 @@ func TestIsTimestampAndUUID(t *testing.T) {
 	}
 	if isUUID("hello") {
 		t.Error("false positive uuid")
+	}
+}
+
+// Cross-record independent diffs must NOT form a false sort_by permutation.
+func TestNoFalseSortAcrossRecords(t *testing.T) {
+	var b strings.Builder
+	// rec1: only index 0 differs alpha→beta; rec2: only index 1 differs beta→alpha
+	// Global merge would look like a permutation; per-record detection must not.
+	fmt.Fprintf(&b, `{"mismatches":[{"path":"$.a[0].x","kind":"value_diff","primary_val":"alpha","shadow_val":"beta"}]}`+"\n")
+	fmt.Fprintf(&b, `{"mismatches":[{"path":"$.a[1].x","kind":"value_diff","primary_val":"beta","shadow_val":"alpha"}]}`+"\n")
+	res, err := Analyze(strings.NewReader(b.String()), 0.80, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.SortBy) != 0 {
+		t.Fatalf("false sort_by across records: %+v", res.SortBy)
 	}
 }

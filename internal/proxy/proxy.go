@@ -185,7 +185,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rid = v
 	}
 
-	s.pool.Enqueue(&shadowJob{
+	if !s.pool.Enqueue(&shadowJob{
 		req:        shadowReq,
 		body:       reqBody,
 		prim:       prim,
@@ -193,7 +193,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		requestID:  rid,
 		method:     r.Method,
 		path:       r.URL.Path,
-	})
+	}) {
+		// Pool full or closed: this goroutine still owns the capture.
+		releaseCapture(prim)
+	}
 }
 
 func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request, error) {
@@ -241,8 +244,7 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		return // transport failure already fed the breaker; no body to diff
 	}
 
-	// Decode Content-Encoding on the primary capture; shadow is requested
-	// with Accept-Encoding: identity so its body is already plain.
+	// Both sides are decoded (primary via Content-Encoding; shadow in pool).
 	primBody := decodeCapturedBody(prim)
 	shadowDecoded := shadowBody
 
@@ -282,26 +284,28 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 
 // decodeCapturedBody gunzips a capture when Content-Encoding says so.
 func decodeCapturedBody(c *capture) []byte {
-	body, _ := decodeMaybeGzip(c.Body, c.Header.Get("Content-Encoding"))
-	return body
+	return decodeByContentEncoding(c.Body, c.Header.Get("Content-Encoding"))
 }
 
-// decodeMaybeGzip returns decoded bytes. The second arg reports whether
-// decoding succeeded when gzip was indicated; otherwise (no encoding) it is true.
-func decodeMaybeGzip(body []byte, contentEncoding string) ([]byte, bool) {
-	if !strings.Contains(strings.ToLower(contentEncoding), "gzip") {
-		return body, true
+// decodeByContentEncoding gunzips body when encoding indicates gzip
+// (handles "gzip", "gzip, deflate", case variants). On decode failure the
+// original bytes are returned.
+func decodeByContentEncoding(body []byte, contentEncoding string) []byte {
+	enc := strings.ToLower(contentEncoding)
+	if !strings.Contains(enc, "gzip") {
+		return body
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(body))
 	if err != nil {
-		return body, false
+		return body
 	}
 	defer zr.Close()
 	out, err := io.ReadAll(io.LimitReader(zr, maxDecodeBytes))
-	if err != nil {
-		return body, false
+	if err != nil && len(out) == 0 {
+		return body
 	}
-	return out, true
+	// Partial decode still better than raw gzip for diffing.
+	return out
 }
 
 const maxDecodeBytes = 16 << 20 // 16MB decode ceiling (defense in depth)

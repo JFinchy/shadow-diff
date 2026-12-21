@@ -106,11 +106,19 @@ func (t *cappedTeeWriter) Flush() {
 func (t *cappedTeeWriter) Unwrap() http.ResponseWriter { return t.w }
 
 // Hijack implements http.Hijacker when the underlying writer supports it.
+// A successful hijack invalidates the capture so snapshot() returns nil and
+// no shadow job is dispatched for protocol upgrades.
 func (t *cappedTeeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := t.w.(http.Hijacker); ok {
-		return h.Hijack()
+	h, ok := t.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("proxy: ResponseWriter %T is not a Hijacker", t.w)
 	}
-	return nil, nil, fmt.Errorf("proxy: ResponseWriter %T is not a Hijacker", t.w)
+	conn, rw, err := h.Hijack()
+	if err == nil && t.cap != nil {
+		releaseCapture(t.cap)
+		t.cap = nil
+	}
+	return conn, rw, err
 }
 
 // snapshot returns the captured response and releases the tee's capture.

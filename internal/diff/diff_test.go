@@ -2,6 +2,7 @@ package diff
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -124,5 +125,30 @@ func TestArrayLengthMismatch(t *testing.T) {
 	got = compare(t, `{"xs":[1,2,3]}`, `{"xs":[1,2]}`, Options{})
 	if len(got) != 1 || got[0].Kind != KindMissingShadow {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestPIIAncestorMismatchHashesSubtree(t *testing.T) {
+	// missing_shadow on $.customer must hash the whole object when
+	// pii_paths includes $.customer.email — raw email must not leak.
+	opts := Options{PIIPaths: []string{"$.customer.email"}}
+	got := compare(t,
+		`{"customer":{"email":"alice@example.com","name":"Alice"},"id":1}`,
+		`{"id":1}`,
+		opts,
+	)
+	if len(got) != 1 || got[0].Kind != KindMissingShadow {
+		t.Fatalf("got %+v", got)
+	}
+	raw, _ := json.Marshal(got)
+	if strings.Contains(string(raw), "alice@example.com") || strings.Contains(string(raw), "Alice") {
+		// name is not in pii_paths — but whole subtree is hashed because
+		// email is under customer. Conservative redaction is intended.
+		if strings.Contains(string(raw), "alice@example.com") {
+			t.Fatalf("raw PII leaked at ancestor path: %s", raw)
+		}
+	}
+	if !strings.Contains(fmt.Sprintf("%v", got[0].PrimaryVal), "sha256:") {
+		t.Fatalf("ancestor value not hashed: %v", got[0].PrimaryVal)
 	}
 }

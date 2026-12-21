@@ -98,9 +98,14 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 	res := &Result{MinRatio: minRatio, MinCount: minCount}
 	byPath := map[string]*PathStats{}
 
-	// Array-order accumulation: parent path → index → sides
-	arrayPrim := map[string]*sideVals{}
-	arrayShadow := map[string]*sideVals{}
+	// Aggregated order-noise votes across records: parent → totals.
+	type orderVote struct {
+		key    string
+		count  int
+		sample int
+		// votes[parent][key] tracks which sort key each record supported
+	}
+	orderVotes := map[string]map[string]*orderVote{}
 
 	sc := bufio.NewScanner(r)
 	// Mismatch lines can be large; raise the token cap.
@@ -118,6 +123,12 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 			return nil, fmt.Errorf("line %d: %w", lineNo, err)
 		}
 		res.Records++
+
+		// Per-record array maps: never merge indices across records (avoids
+		// false multiset permutations from independent value diffs).
+		recPrim := map[string]*sideVals{}
+		recShadow := map[string]*sideVals{}
+
 		for _, m := range rec.Mismatches {
 			res.Mismatches++
 			st, ok := byPath[m.Path]
@@ -127,10 +138,28 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 			}
 			classifyInto(st, m)
 
-			// Accumulate array-order samples from both element-level and leaf paths.
 			if m.Kind == "value_diff" {
-				accumulateArray(arrayPrim, arrayShadow, m)
+				accumulateArray(recPrim, recShadow, m)
 			}
+		}
+
+		// Score order noise within this record only, then aggregate votes.
+		for parent, prim := range recPrim {
+			sh := recShadow[parent]
+			key, count, sample := detectSortKey(prim.byIndex, sh.byIndex)
+			if key == "" || sample < 2 {
+				continue
+			}
+			if orderVotes[parent] == nil {
+				orderVotes[parent] = map[string]*orderVote{}
+			}
+			v := orderVotes[parent][key]
+			if v == nil {
+				v = &orderVote{key: key}
+				orderVotes[parent][key] = v
+			}
+			v.count += count
+			v.sample += sample
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -148,9 +177,11 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 		// Prefer the dominant kind; only ignore when one noise kind dominates.
 		if ratioTS >= minRatio && st.Timestamps >= st.UUIDs {
 			cp := *st
+			cp.Path = generalizeIndexPath(cp.Path)
 			res.IgnorePaths = append(res.IgnorePaths, cp)
 		} else if ratioUUID >= minRatio {
 			cp := *st
+			cp.Path = generalizeIndexPath(cp.Path)
 			res.IgnorePaths = append(res.IgnorePaths, cp)
 		}
 	}
@@ -158,19 +189,22 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 		return res.IgnorePaths[i].Path < res.IgnorePaths[j].Path
 	})
 
-	// Promote sort_by candidates from array-order samples.
-	// Order noise needs at least 2 elements; minCount applies to ignore_paths.
-	for parent, prim := range arrayPrim {
-		sh := arrayShadow[parent]
-		key, count, sample := detectSortKey(prim.byIndex, sh.byIndex)
-		if key == "" || sample < 2 {
+	// Promote sort_by candidates: pick the best-supported key per parent.
+	for parent, keys := range orderVotes {
+		var best *orderVote
+		for _, v := range keys {
+			if best == nil || v.count > best.count || (v.count == best.count && v.sample > best.sample) {
+				best = v
+			}
+		}
+		if best == nil || best.sample < 2 {
 			continue
 		}
 		res.SortBy = append(res.SortBy, SortCandidate{
 			ArrayPath: parent,
-			Key:       key,
-			Count:     count,
-			Sample:    sample,
+			Key:       best.key,
+			Count:     best.count,
+			Sample:    best.sample,
 		})
 	}
 	sort.Slice(res.SortBy, func(i, j int) bool {
@@ -486,4 +520,11 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+var idxSegmentRe = regexp.MustCompile(`\[\d+\]`)
+
+// generalizeIndexPath rewrites concrete indices to [*] so rules cover all elements.
+func generalizeIndexPath(p string) string {
+	return idxSegmentRe.ReplaceAllString(p, "[*]")
 }
