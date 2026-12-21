@@ -5,18 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strings"
 )
-
-// DefaultPIIHasher SHA-256-hashes scalar values (and JSON-encoded composites)
-// when the path matches a configured pii_path. Non-scalar values are hashed
-// via their canonical JSON encoding.
-func DefaultPIIHasher(path string, val any) any {
-	if val == nil {
-		return nil
-	}
-	return HashValue(val)
-}
 
 // HashValue returns a short hex digest suitable for mismatch logs.
 // Structured values are marshaled first so equality still correlates without
@@ -40,9 +29,12 @@ func HashValue(val any) string {
 	return "sha256:" + hex.EncodeToString(sum[:8]) // 64-bit prefix; enough to correlate
 }
 
-// HasherFromPaths returns a hasher that redacts matching paths and any
-// ancestor path whose subtree contains a PII path (so missing/extra/type
-// mismatches on a parent key never leak raw descendants).
+// HasherFromPaths returns a hasher that redacts:
+//   - values whose path matches a pii_path (exact or wildcard), and
+//   - values at ancestor paths of a pii_path (missing/extra/type on a parent), and
+//   - values at descendants when pii_path names a parent subtree (e.g. $.customer).
+//
+// Non-PII paths pass through unchanged.
 func HasherFromPaths(piiPaths []string) func(path string, val any) any {
 	if len(piiPaths) == 0 {
 		return func(_ string, val any) any { return val }
@@ -55,23 +47,41 @@ func HasherFromPaths(piiPaths []string) func(path string, val any) any {
 	}
 }
 
-// coversPII reports whether path is a PII path or an ancestor of one.
+// coversPII reports whether a mismatch at path must be redacted given piiPaths.
+// True when path matches a pattern, is an ancestor of one, or is a descendant
+// of a non-leaf pattern (subtree protection).
 func coversPII(path string, piiPaths []string) bool {
+	pathSegs := splitPath(path)
 	for _, p := range piiPaths {
-		if path == p {
+		// Exact / wildcard equality (path is the PII leaf or matches pattern).
+		if pathMatches(path, p) {
 			return true
 		}
-		// path is a strict ancestor of p (p lives under path)
-		if strings.HasPrefix(p, path+".") || strings.HasPrefix(p, path+"[") {
+		pSegs := splitPath(p)
+		// path is a strict ancestor of the PII pattern (emit on parent key).
+		if len(pathSegs) <= len(pSegs) && segPrefixMatch(pathSegs, pSegs) {
 			return true
 		}
-		// Wildcard patterns under path, e.g. path=$.customer, p=$.customer.*.email
-		if strings.HasPrefix(p, path) {
-			rest := p[len(path):]
-			if strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, ".*") {
-				return true
-			}
+		// PII pattern is an ancestor/subtree of path (config names a parent).
+		if len(pSegs) <= len(pathSegs) && segPrefixMatch(pSegs, pathSegs) {
+			return true
 		}
 	}
 	return false
+}
+
+// segPrefixMatch reports whether pat is a segment-wise prefix of concrete
+// (pat may contain wildcards; concrete segments are matched against them).
+func segPrefixMatch(pat, concrete []string) bool {
+	if len(pat) > len(concrete) {
+		return false
+	}
+	for i := range pat {
+		// Wildcards live on the pattern side (pat[i]); also accept reverse
+		// when both are concrete and equal.
+		if !segMatch(concrete[i], pat[i]) && pat[i] != concrete[i] {
+			return false
+		}
+	}
+	return true
 }

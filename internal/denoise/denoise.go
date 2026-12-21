@@ -191,8 +191,14 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 
 	// Promote sort_by candidates: pick the best-supported key per parent.
 	for parent, keys := range orderVotes {
+		keyNames := make([]string, 0, len(keys))
+		for k := range keys {
+			keyNames = append(keyNames, k)
+		}
+		sort.Strings(keyNames) // deterministic tie-break
 		var best *orderVote
-		for _, v := range keys {
+		for _, k := range keyNames {
+			v := keys[k]
 			if best == nil || v.count > best.count || (v.count == best.count && v.sample > best.sample) {
 				best = v
 			}
@@ -201,7 +207,7 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 			continue
 		}
 		res.SortBy = append(res.SortBy, SortCandidate{
-			ArrayPath: parent,
+			ArrayPath: generalizeIndexPath(parent),
 			Key:       best.key,
 			Count:     best.count,
 			Sample:    best.sample,

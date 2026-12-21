@@ -152,3 +152,68 @@ func TestPIIAncestorMismatchHashesSubtree(t *testing.T) {
 		t.Fatalf("ancestor value not hashed: %v", got[0].PrimaryVal)
 	}
 }
+
+func TestHasherFromPathsProductionPath(t *testing.T) {
+	// Must use HasherFromPaths explicitly — Compare's default was masking bugs.
+	h := HasherFromPaths([]string{"$.customer.email"})
+
+	// Leaf match
+	if got := h("$.customer.email", "a@b.com"); got == "a@b.com" {
+		t.Fatal("leaf not hashed")
+	}
+	// Non-PII leaf untouched
+	if got := h("$.customer.name", "Alice"); got != "Alice" {
+		t.Fatalf("non-PII redacted: %v", got)
+	}
+	// Ancestor of PII (missing customer object)
+	if got := h("$.customer", map[string]any{"email": "a@b.com"}); got == "a@b.com" {
+		t.Fatal("ancestor not hashed")
+	}
+	if s, ok := h("$.customer", map[string]any{"email": "a@b.com"}).(string); !ok || !strings.HasPrefix(s, "sha256:") {
+		t.Fatalf("ancestor hash missing: %v", h("$.customer", map[string]any{"email": "a@b.com"}))
+	}
+}
+
+func TestHasherFromPathsParentSubtreeConfig(t *testing.T) {
+	// pii_paths: ["$.customer"] must protect every descendant leaf.
+	h := HasherFromPaths([]string{"$.customer"})
+	got := h("$.customer.email", "raw@example.com")
+	if s, ok := got.(string); !ok || !strings.HasPrefix(s, "sha256:") {
+		t.Fatalf("descendant of parent pii_path not hashed: %v", got)
+	}
+}
+
+func TestHasherFromPathsWildcards(t *testing.T) {
+	h := HasherFromPaths([]string{"$.items[*].email", "$.customer.*.email"})
+	for _, p := range []string{"$.items[0].email", "$.items[12].email", "$.customer.home.email"} {
+		got := h(p, "secret@example.com")
+		if s, ok := got.(string); !ok || !strings.HasPrefix(s, "sha256:") {
+			t.Fatalf("wildcard path %s not hashed: %v", p, got)
+		}
+	}
+	// Sibling not under pattern
+	if got := h("$.items[0].name", "n"); got != "n" {
+		t.Fatalf("sibling redacted: %v", got)
+	}
+}
+
+func TestCompareUsesPathAwareHasherByDefault(t *testing.T) {
+	// Regression: DefaultPIIHasher used to hash-everything and mask coversPII.
+	opts := Options{PIIPaths: []string{"$.customer.email"}}
+	got := compare(t,
+		`{"customer":{"email":"a@b.com","name":"Alice"},"id":1}`,
+		`{"customer":{"email":"a@b.com","name":"Bob"},"id":1}`,
+		opts,
+	)
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	raw, _ := json.Marshal(got)
+	if strings.Contains(string(raw), "a@b.com") {
+		t.Fatalf("email leaked: %s", raw)
+	}
+	// name is NOT in pii_paths — must remain raw for debuggability.
+	if !strings.Contains(string(raw), "Alice") || !strings.Contains(string(raw), "Bob") {
+		t.Fatalf("non-PII name should stay raw: %s", raw)
+	}
+}

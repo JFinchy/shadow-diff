@@ -301,10 +301,10 @@ func decodeByContentEncoding(body []byte, contentEncoding string) []byte {
 	}
 	defer zr.Close()
 	out, err := io.ReadAll(io.LimitReader(zr, maxDecodeBytes))
-	if err != nil && len(out) == 0 {
+	if err != nil {
+		// Truncated/corrupt gzip: keep raw bytes rather than a torn decode.
 		return body
 	}
-	// Partial decode still better than raw gzip for diffing.
 	return out
 }
 

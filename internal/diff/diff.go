@@ -52,7 +52,9 @@ func Compare(primaryBody, shadowBody []byte, opts Options) ([]Mismatch, error) {
 
 	hash := opts.HashPII
 	if hash == nil && len(opts.PIIPaths) > 0 {
-		hash = DefaultPIIHasher
+		// Production path: path-aware hasher (DefaultPIIHasher hashes everything
+		// and is only for callers that explicitly opt in).
+		hash = HasherFromPaths(opts.PIIPaths)
 	}
 
 	var out []Mismatch
@@ -265,19 +267,19 @@ func splitPath(p string) []string {
 	// "$.a[0].b" → ["$", "a", "[0]", "b"]
 	var segs []string
 	cur := strings.Builder{}
+	flush := func() {
+		if cur.Len() > 0 {
+			segs = append(segs, cur.String())
+			cur.Reset()
+		}
+	}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		switch c {
 		case '.':
-			if cur.Len() > 0 {
-				segs = append(segs, cur.String())
-				cur.Reset()
-			}
+			flush()
 		case '[':
-			if cur.Len() > 0 {
-				segs = append(segs, cur.String())
-				cur.Reset()
-			}
+			flush()
 			cur.WriteByte(c)
 			for i+1 < len(p) && p[i+1] != ']' && p[i+1] != '.' {
 				i++
@@ -293,9 +295,7 @@ func splitPath(p string) []string {
 			cur.WriteByte(c)
 		}
 	}
-	if cur.Len() > 0 {
-		segs = append(segs, cur.String())
-	}
+	flush()
 	return segs
 }
 
