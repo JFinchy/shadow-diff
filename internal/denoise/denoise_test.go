@@ -87,11 +87,6 @@ func TestDenoiseFixtureExactYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Records != 100 {
-		// 40 + 40 + 20*2 = 120 records — recount: we write one record per write().
-		// 40 + 40 + 40 = 120. Adjust expectation to actual writes.
-		t.Logf("records = %d", res.Records)
-	}
 	if res.Records != 120 {
 		t.Fatalf("records = %d, want 120 (40 ts + 40 uuid + 40 array)", res.Records)
 	}

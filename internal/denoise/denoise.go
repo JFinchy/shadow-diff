@@ -127,9 +127,6 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 			}
 			classifyInto(st, m)
 
-			if m.Kind != "value_diff" && m.Kind != "type_diff" {
-				// still counted in path stats via classifyInto for ignore_paths
-			}
 			// Accumulate array-order samples from both element-level and leaf paths.
 			if m.Kind == "value_diff" {
 				accumulateArray(arrayPrim, arrayShadow, m)

@@ -250,3 +250,21 @@ func TestUnknownOperationNameFailsClosed(t *testing.T) {
 		t.Fatal("unresolvable name against mutation doc must fail closed")
 	}
 }
+
+func TestGraphQLMutationViaQueryParams(t *testing.T) {
+	g := NewStaticGuard(1.0, false, "")
+	r := httptest.NewRequest("GET", "/graphql?query=mutation%20%7B%20deleteAll%20%7D", nil)
+	ok, reason := g.ShouldShadow(r, nil)
+	if ok {
+		t.Fatal("GET mutation via query param must be blocked")
+	}
+	if reason != ReasonGraphQLMutation {
+		t.Errorf("reason = %q, want %q", reason, ReasonGraphQLMutation)
+	}
+
+	r = httptest.NewRequest("GET", "/graphql?query=query%20%7B%20me%20%7D", nil)
+	ok, reason = g.ShouldShadow(r, nil)
+	if !ok {
+		t.Errorf("legitimate GET query blocked: %s", reason)
+	}
+}

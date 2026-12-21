@@ -30,6 +30,8 @@ type Pool struct {
 	done    chan struct{}
 	close   sync.Once
 	wg      sync.WaitGroup
+	mu      sync.RWMutex
+	closed  bool
 
 	onSuccess func()
 	onFailure func()
@@ -75,18 +77,15 @@ func NewPool(size int, timeout time.Duration, client *http.Client) *Pool {
 }
 
 // Enqueue never blocks: if the pool is saturated or closed the job is dropped.
-// Never sends on a closed channel — selects on done first.
+// RLock excludes Close's write-lock so a job can never land after drain.
 func (p *Pool) Enqueue(job *shadowJob) bool {
-	select {
-	case <-p.done:
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
 		p.dropped.Add(1)
 		return false
-	default:
 	}
 	select {
-	case <-p.done:
-		p.dropped.Add(1)
-		return false
 	case p.jobs <- job:
 		p.sent.Add(1)
 		return true
@@ -98,19 +97,19 @@ func (p *Pool) Enqueue(job *shadowJob) bool {
 
 // Close stops accepting jobs, waits for in-flight dispatches, and is idempotent.
 func (p *Pool) Close() {
-	p.close.Do(func() {
-		close(p.done)
-	})
 	p.Wait()
 }
 
 // Wait blocks until all workers have exited and abandoned jobs are released.
 func (p *Pool) Wait() {
 	p.close.Do(func() {
+		p.mu.Lock()
+		p.closed = true
 		close(p.done)
+		p.mu.Unlock()
 	})
 	p.wg.Wait()
-	// Drain any jobs left in the channel after workers exited.
+	// No Enqueue can send after closed=true; drain is race-free.
 	for {
 		select {
 		case job := <-p.jobs:

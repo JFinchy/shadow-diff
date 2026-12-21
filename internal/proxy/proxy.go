@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"log/slog"
@@ -206,6 +207,10 @@ func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request
 	}
 	req.Header = r.Header.Clone()
 	req.Host = s.shadowBase.Host
+	// Always ask the shadow for an identity body so structural diff sees JSON,
+	// not a second gzip stream (Transport will not auto-decode cloned headers).
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Del("Content-Encoding")
 	if len(body) > 0 {
 		req.ContentLength = int64(len(body))
 	}
@@ -236,8 +241,18 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		return // transport failure already fed the breaker; no body to diff
 	}
 
-	mismatches, err := diff.Compare(prim.Body, shadowBody, s.diffOpts)
+	// Decode Content-Encoding on the primary capture; shadow is requested
+	// with Accept-Encoding: identity so its body is already plain.
+	primBody := decodeCapturedBody(prim)
+	shadowDecoded := shadowBody
+
+	mismatches, err := diff.Compare(primBody, shadowDecoded, s.diffOpts)
 	if err != nil {
+		// Non-JSON (or still-unparseable): only emit when bytes actually differ.
+		// Identical plain-text / gzip-of-same-content must not create noise.
+		if bytes.Equal(primBody, shadowDecoded) || bytes.Equal(prim.Body, shadowBody) {
+			return
+		}
 		mismatches = []diff.Mismatch{{
 			Path:       job.path,
 			Kind:       diff.KindTypeDiff,
@@ -264,6 +279,32 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		s.log.Error("jsonl write failed", "err", err)
 	}
 }
+
+// decodeCapturedBody gunzips a capture when Content-Encoding says so.
+func decodeCapturedBody(c *capture) []byte {
+	body, _ := decodeMaybeGzip(c.Body, c.Header.Get("Content-Encoding"))
+	return body
+}
+
+// decodeMaybeGzip returns decoded bytes. The second arg reports whether
+// decoding succeeded when gzip was indicated; otherwise (no encoding) it is true.
+func decodeMaybeGzip(body []byte, contentEncoding string) ([]byte, bool) {
+	if !strings.Contains(strings.ToLower(contentEncoding), "gzip") {
+		return body, true
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body, false
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, maxDecodeBytes))
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+const maxDecodeBytes = 16 << 20 // 16MB decode ceiling (defense in depth)
 
 func mismatchesToAny(in []diff.Mismatch) []any {
 	out := make([]any, len(in))

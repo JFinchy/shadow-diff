@@ -287,9 +287,6 @@ func sortArrayBy(arr []any, key string) []any {
 		}
 	}
 	// Stable sort: objects by key value, non-objects after, original order preserved.
-	out := make([]any, 0, len(arr))
-	objs := make([]any, 0, len(arr))
-	// Use sort.SliceStable on indices.
 	idxs := make([]int, len(arr))
 	for i := range idxs {
 		idxs[i] = i
@@ -304,14 +301,11 @@ func sortArrayBy(arr []any, key string) []any {
 		}
 		return lessAny(ia.val, ib.val)
 	}
-	// insertion sort stable via sort.SliceStable
 	for i := 1; i < len(idxs); i++ {
 		for j := i; j > 0 && less(idxs[j], idxs[j-1]); j-- {
 			idxs[j], idxs[j-1] = idxs[j-1], idxs[j]
 		}
 	}
-	_ = objs
-	_ = out
 	sorted := make([]any, len(arr))
 	for i, ix := range idxs {
 		sorted[i] = arr[ix]

@@ -54,6 +54,9 @@ func runProxy(args []string) int {
 	fs.SetOutput(os.Stderr)
 	configPath := fs.String("config", "shadow.yaml", "path to YAML config file")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitConfig
 	}
 
@@ -76,6 +79,9 @@ func runDenoise(args []string) int {
 	minRatio := fs.Float64("min-ratio", denoise.DefaultMinRatio, "minimum noise ratio to emit a rule")
 	minCount := fs.Int("min-count", denoise.DefaultMinCount, "minimum observations at a path to emit a rule")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
 		return exitConfig
 	}
 	if fs.NArg() != 1 {

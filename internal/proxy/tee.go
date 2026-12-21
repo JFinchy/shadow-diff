@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
+	"fmt"
+	"net"
 	"net/http"
 	"sync"
 )
@@ -96,6 +99,18 @@ func (t *cappedTeeWriter) Flush() {
 	if f, ok := t.w.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Unwrap exposes the original ResponseWriter so httputil.ReverseProxy can
+// detect Hijacker/CloseNotifier/etc. for protocol upgrades (WebSocket).
+func (t *cappedTeeWriter) Unwrap() http.ResponseWriter { return t.w }
+
+// Hijack implements http.Hijacker when the underlying writer supports it.
+func (t *cappedTeeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := t.w.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("proxy: ResponseWriter %T is not a Hijacker", t.w)
 }
 
 // snapshot returns the captured response and releases the tee's capture.

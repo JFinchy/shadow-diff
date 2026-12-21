@@ -89,6 +89,10 @@ func (g *StaticGuard) ShouldShadow(r *http.Request, bodyPreview []byte) (bool, s
 
 	// Check GraphQL mutations before the method guard so the reason is specific.
 	mutation := isGraphQLMutation(r.Header.Get("Content-Type"), bodyPreview)
+	// GET/HEAD may smuggle a mutation via ?query= (empty body).
+	if !mutation && readOnly {
+		mutation = isGraphQLMutationQuery(r)
+	}
 	if mutation && (!g.allowMutations || g.dryRunHeader == "") {
 		return false, ReasonGraphQLMutation
 	}
@@ -102,6 +106,16 @@ func (g *StaticGuard) ShouldShadow(r *http.Request, bodyPreview []byte) (bool, s
 		return false, ReasonNotSampled
 	}
 	return true, ReasonOK
+}
+
+// isGraphQLMutationQuery reports whether URL query parameters carry a mutation.
+func isGraphQLMutationQuery(r *http.Request) bool {
+	q := r.URL.Query()
+	query := q.Get("query")
+	if query == "" {
+		return false
+	}
+	return selectedOperationKind(query, q.Get("operationName")) == "mutation"
 }
 
 // DryRunHeader returns the configured dry-run header name (empty if none).
