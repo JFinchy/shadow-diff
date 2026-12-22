@@ -1,0 +1,71 @@
+package scorecard
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestTemplateRoute(t *testing.T) {
+	cases := []struct {
+		method, path, want string
+	}{
+		{"GET", "/invoices/123", "GET /invoices/:id"},
+		{"get", "/health", "GET /health"},
+		{"GET", "/orders/550e8400-e29b-41d4-a716-446655440000/items", "GET /orders/:id/items"},
+		{"GET", "/invoices/123", "GET /invoices/:id"},
+		{"POST", "/v1/users", "POST /v1/users"},
+	}
+	for _, tc := range cases {
+		if got := TemplateRoute(tc.method, tc.path); got != tc.want {
+			t.Errorf("TemplateRoute(%s,%s) = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestBuildCounts(t *testing.T) {
+	jsonl := `
+{"method":"GET","path":"/invoices/1","primary_latency_ms":5,"shadow_latency_ms":6,"mismatches":[],"emitted_at":"2026-01-01T00:00:00Z"}
+{"method":"GET","path":"/invoices/2","primary_latency_ms":5,"shadow_latency_ms":6,"mismatches":[],"emitted_at":"2026-01-01T00:00:01Z"}
+{"method":"GET","path":"/invoices/3","primary_latency_ms":5,"shadow_latency_ms":9,"mismatches":[{"path":"$.total","kind":"value_diff"}],"emitted_at":"2026-01-01T00:00:02Z"}
+{"method":"GET","path":"/health","primary_latency_ms":1,"shadow_latency_ms":1,"mismatches":[],"emitted_at":"2026-01-01T00:00:03Z"}
+`
+	sc, err := Build(strings.NewReader(jsonl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.Total != 4 || sc.Dirty != 1 {
+		t.Fatalf("total=%d dirty=%d", sc.Total, sc.Dirty)
+	}
+	var inv *RouteStats
+	for i := range sc.Routes {
+		if sc.Routes[i].Route == "GET /invoices/:id" {
+			inv = &sc.Routes[i]
+		}
+	}
+	if inv == nil {
+		t.Fatalf("missing invoice route: %+v", sc.Routes)
+	}
+	if inv.Samples != 3 || inv.Matched != 2 || inv.Mismatched != 1 {
+		t.Fatalf("inv = %+v", inv)
+	}
+	if inv.MismatchRate < 0.33 || inv.MismatchRate > 0.34 {
+		t.Errorf("rate = %v", inv.MismatchRate)
+	}
+	if len(inv.TopMismatchPaths) == 0 || inv.TopMismatchPaths[0] != "$.total" {
+		t.Errorf("top paths = %v", inv.TopMismatchPaths)
+	}
+	md := sc.Markdown()
+	if !strings.Contains(md, "GET /invoices/:id") {
+		t.Errorf("markdown missing route:\n%s", md)
+	}
+}
+
+func TestP95(t *testing.T) {
+	var ds []int64
+	for i := 1; i <= 100; i++ {
+		ds = append(ds, int64(i))
+	}
+	if got := p95(ds); got < 95 || got > 100 {
+		t.Errorf("p95 = %d", got)
+	}
+}

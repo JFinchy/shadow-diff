@@ -23,15 +23,19 @@ type DiffResult struct {
 	PrimaryLatencyMS int64     `json:"primary_latency_ms"`
 	ShadowLatencyMS  int64     `json:"shadow_latency_ms"`
 	QueueWaitMS      int64     `json:"queue_wait_ms"`
+	WriteAttempt     bool      `json:"write_attempt,omitempty"`
+	DryRunViolation  bool      `json:"dry_run_violation,omitempty"`
 	Mismatches       []any     `json:"mismatches"`
 	EmittedAt        time.Time `json:"emitted_at"`
 }
 
 // Counter names required by the PRD / backlog.
 const (
-	CounterMismatch         = "shadow.diff.mismatch"
-	CounterSkippedOversized = "shadow.skipped.oversized"
-	CounterShadowSkipped    = "shadow.skipped"
+	CounterMismatch             = "shadow.diff.mismatch"
+	CounterSkippedOversized     = "shadow.skipped.oversized"
+	CounterShadowSkipped        = "shadow.skipped"
+	CounterSideEffectDispatched = "shadow.side_effect.dispatched"
+	CounterDryRunMissing        = "shadow.side_effect.dry_run_missing"
 )
 
 // Metrics is a minimal counter registry (OTLP export lands with the OTel SDK

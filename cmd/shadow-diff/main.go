@@ -2,17 +2,21 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
 	"github.com/your-org/shadow-diff/internal/denoise"
+	"github.com/your-org/shadow-diff/internal/gate"
 	"github.com/your-org/shadow-diff/internal/proxy"
+	"github.com/your-org/shadow-diff/internal/scorecard"
 )
 
 const (
@@ -36,6 +40,10 @@ func run(args []string) int {
 		return runProxy(args[1:])
 	case "denoise":
 		return runDenoise(args[1:])
+	case "scorecard":
+		return runScorecard(args[1:])
+	case "gate":
+		return runGate(args[1:])
 	case "version":
 		fmt.Println("shadow-diff v0.1.0")
 		return exitOK
@@ -97,6 +105,89 @@ func runDenoise(args []string) int {
 	return exitOK
 }
 
+func runScorecard(args []string) int {
+	fs := flag.NewFlagSet("scorecard", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	outPath := fs.String("out", "", "optional path to write JSON scorecard")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitConfig
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: shadow-diff scorecard [-out scorecard.json] <mismatches.jsonl>")
+		return exitConfig
+	}
+	sc, err := scorecard.BuildFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "scorecard error: %v\n", err)
+		return exitError
+	}
+	if *outPath != "" {
+		if err := sc.WriteJSON(*outPath); err != nil {
+			fmt.Fprintf(os.Stderr, "scorecard write error: %v\n", err)
+			return exitError
+		}
+	}
+	fmt.Print(sc.Markdown())
+	return exitOK
+}
+
+func runGate(args []string) int {
+	fs := flag.NewFlagSet("gate", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	minSamples := fs.Int("min-samples", 50, "minimum samples per route")
+	maxRate := fs.Float64("max-mismatch-rate", 0, "maximum allowed mismatch rate [0,1]")
+	routesCSV := fs.String("routes", "", "comma-separated route templates to evaluate")
+	requireAll := fs.Bool("require-all-routes", false, "fail when a listed route has no samples")
+	jsonOut := fs.Bool("json", false, "print machine-readable result JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitConfig
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: shadow-diff gate <mismatches.jsonl>")
+		return exitConfig
+	}
+	sc, err := scorecard.BuildFile(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gate error: %v\n", err)
+		return exitError
+	}
+	var routeList []string
+	if *routesCSV != "" {
+		for _, r := range strings.Split(*routesCSV, ",") {
+			if r = strings.TrimSpace(r); r != "" {
+				routeList = append(routeList, r)
+			}
+		}
+	}
+	res := gate.Evaluate(sc, gate.Options{
+		MinSamples:       *minSamples,
+		MaxMismatchRate:  *maxRate,
+		Routes:           routeList,
+		RequireAllRoutes: *requireAll,
+	})
+	if *jsonOut {
+		b, _ := json.Marshal(res)
+		fmt.Println(string(b))
+	} else if res.Ready {
+		fmt.Fprintln(os.Stderr, "GATE READY")
+	} else {
+		fmt.Fprintln(os.Stderr, "GATE NOT READY:")
+		for _, r := range res.Reasons {
+			fmt.Fprintf(os.Stderr, "  - %s\n", r)
+		}
+	}
+	if res.Ready {
+		return exitOK
+	}
+	return exitError
+}
+
 func serve(cfg *config.Config) error {
 	srv, err := proxy.New(cfg, slog.Default())
 	if err != nil {
@@ -122,13 +213,15 @@ func usage() {
 	fmt.Fprint(os.Stderr, `shadow-diff — safe shadow reverse proxy for API migrations
 
 Usage:
-  shadow-diff proxy  --config shadow.yaml   Run the sidecar reverse proxy
-  shadow-diff denoise <mismatches.jsonl>    Cluster noisy mismatches into YAML rules
-  shadow-diff version                       Print version
+  shadow-diff proxy     --config shadow.yaml   Run the sidecar reverse proxy
+  shadow-diff denoise   <mismatches.jsonl>    Cluster noisy mismatches into YAML rules
+  shadow-diff scorecard <mismatches.jsonl>    Per-route readiness report
+  shadow-diff gate      <mismatches.jsonl>    Cutover gate (0 ready, 1 not ready)
+  shadow-diff version                         Print version
 
 Exit codes:
-  0  success
-  1  runtime error
+  0  success / gate ready
+  1  runtime error / gate not ready
   2  invalid config or usage
 `)
 }

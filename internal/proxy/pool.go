@@ -12,15 +12,17 @@ import (
 
 // shadowJob is one async shadow dispatch unit.
 type shadowJob struct {
-	req        *http.Request
-	body       []byte // bounded request body snapshot; nil if none
-	prim       *capture
-	enqueuedAt time.Time
-	requestID  string
-	traceID    string
-	primaryLat time.Duration
-	method     string
-	path       string
+	req             *http.Request
+	body            []byte // bounded request body snapshot; nil if none
+	prim            *capture
+	enqueuedAt      time.Time
+	requestID       string
+	traceID         string
+	primaryLat      time.Duration
+	method          string
+	path            string
+	writeAttempt    bool
+	dryRunViolation bool
 }
 
 // Pool is a fixed-size worker pool that dispatches shadow requests without

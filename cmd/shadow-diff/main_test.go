@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,5 +78,53 @@ func TestRunDenoiseEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(got, "ignore_paths") || !strings.Contains(got, "updated_at") {
 		t.Fatalf("denoise output missing rules: %s", got)
+	}
+}
+
+func TestRunScorecardAndGate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m.jsonl")
+
+	// 50 clean on /invoices/:id, 1 dirty on /billing/:id, 50 clean on /billing/:id
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		b.WriteString(`{"method":"GET","path":"/invoices/1","primary_latency_ms":2,"shadow_latency_ms":2,"mismatches":[],"emitted_at":"2026-01-01T00:00:00Z"}` + "\n")
+	}
+	for i := 0; i < 50; i++ {
+		m := `"mismatches":[]`
+		if i == 0 {
+			m = `"mismatches":[{"path":"$.x","kind":"value_diff"}]`
+		}
+		fmt.Fprintf(&b, `{"method":"GET","path":"/billing/9","primary_latency_ms":2,"shadow_latency_ms":2,%s,"emitted_at":"2026-01-01T00:00:00Z"}`+"\n", m)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scorecard exits 0 and prints table
+	if code := run([]string{"scorecard", path}); code != exitOK {
+		t.Errorf("scorecard exit = %d", code)
+	}
+
+	// Gate: dirty route fails (allowlist both routes, require samples)
+	code := run([]string{
+		"gate", "-min-samples", "50", "-routes", "GET /invoices/:id,GET /billing/:id", path,
+	})
+	if code != exitError {
+		t.Errorf("gate with dirty route exit = %d, want %d", code, exitError)
+	}
+
+	// Gate: clean-only scope passes
+	cleanPath := filepath.Join(dir, "clean.jsonl")
+	var c strings.Builder
+	for i := 0; i < 50; i++ {
+		c.WriteString(`{"method":"GET","path":"/invoices/1","primary_latency_ms":1,"shadow_latency_ms":1,"mismatches":[],"emitted_at":"2026-01-01T00:00:00Z"}` + "\n")
+	}
+	if err := os.WriteFile(cleanPath, []byte(c.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code = run([]string{"gate", "-min-samples", "50", "-routes", "GET /invoices/:id", cleanPath})
+	if code != exitOK {
+		t.Errorf("clean gate exit = %d, want 0", code)
 	}
 }

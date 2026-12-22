@@ -20,7 +20,7 @@ Inspired by record/replay parity gates and obligations tracking. Goal: turn
 mismatch noise into a **cutover decision** (“is this route proven?”) instead of
 a log-scraping exercise.
 
-- [ ] **P5.1 — Per-Route Parity Scorecard (`shadow-diff scorecard`):**
+- [x] **P5.1 — Per-Route Parity Scorecard (`shadow-diff scorecard`):**
   Aggregate JSONL + in-memory counters into a per-route readiness table:
   `route`, `samples`, `matched`, `mismatched`, `mismatch_rate`, `p95_latency_delta_ms`,
   `last_sample_at`, `top_mismatch_paths`. Persist incrementally to
@@ -34,7 +34,7 @@ a log-scraping exercise.
   *AC: Integration test drives 50 mixed-OK/mismatch requests and scorecard shows
   exact per-route counts + non-ready flags for under-sampled routes.*
 
-- [ ] **P5.2 — Cutover Gate (`shadow-diff gate --config shadow.yaml`):**
+- [x] **P5.2 — Cutover Gate (`shadow-diff gate --config shadow.yaml`):**
   Exit-code gate over the scorecard for CI/CD and deploy pipelines.
   Flags: `--min-samples N` (default 50), `--max-mismatch-rate F` (default 0),
   `--routes /invoices,/billing` (optional allowlist), `--require-all-routes`
@@ -49,7 +49,7 @@ a log-scraping exercise.
   gate exits 1 listing only the dirty route; after denoise + ignore_paths
   re-run, gate exits 0.*
 
-- [ ] **P5.3 — Side-Effect Observability (shadow mutation census):**
+- [x] **P5.3 — Side-Effect Observability (shadow mutation census):**
   Close the “response looks equal but writes differ” blind spot. Count and
   classify shadow dispatches that would be writes (non-GET/HEAD or GraphQL
   mutation) when `allow_mutations` is on; always record a **dry-run contract
@@ -64,7 +64,7 @@ a log-scraping exercise.
   counted and a missing dry-run header increments the violation counter and
   blocks `gate`.*
 
-- [ ] **P5.4 — Dual-Hop Correlation IDs & Timing:**
+- [x] **P5.4 — Dual-Hop Correlation IDs & Timing:**
   Make a mismatch diagnosable without guesswork. Inject/propagate
   `X-Shadow-Diff-Trace` (or reuse inbound `traceparent` if present) on both
   primary and shadow hops; record `trace_id`, `primary_latency_ms`,

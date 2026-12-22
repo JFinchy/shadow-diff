@@ -194,8 +194,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shadowReq.Header.Set(s.traceHeader, traceID)
+	writeAttempt := false
+	dryRunViolation := false
 	if s.allowMut && s.dryRunHeader != "" {
 		shadowReq.Header.Set(s.dryRunHeader, "true")
+	}
+	// P5.3 side-effect census: count write dispatches and dry-run contract gaps.
+	if s.allowMut && strings.ToUpper(r.Method) != http.MethodGet && strings.ToUpper(r.Method) != http.MethodHead {
+		writeAttempt = true
+		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
+		if s.dryRunHeader == "" || shadowReq.Header.Get(s.dryRunHeader) == "" {
+			dryRunViolation = true
+			s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
+		}
 	}
 
 	rid := fmt.Sprintf("%d", s.requestID.Add(1))
@@ -204,15 +215,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.pool.Enqueue(&shadowJob{
-		req:        shadowReq,
-		body:       reqBody,
-		prim:       prim,
-		enqueuedAt: time.Now(),
-		requestID:  rid,
-		traceID:    traceID,
-		primaryLat: primaryLatency,
-		method:     r.Method,
-		path:       r.URL.Path,
+		req:             shadowReq,
+		body:            reqBody,
+		prim:            prim,
+		enqueuedAt:      time.Now(),
+		requestID:       rid,
+		traceID:         traceID,
+		primaryLat:      primaryLatency,
+		method:          r.Method,
+		path:            r.URL.Path,
+		writeAttempt:    writeAttempt,
+		dryRunViolation: dryRunViolation,
 	}) {
 		// Pool full or closed: this goroutine still owns the capture.
 		releaseCapture(prim)
@@ -349,6 +362,8 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		PrimaryLatencyMS: job.primaryLat.Milliseconds(),
 		ShadowLatencyMS:  shadowLatency.Milliseconds(),
 		QueueWaitMS:      queueWait,
+		WriteAttempt:     job.writeAttempt,
+		DryRunViolation:  job.dryRunViolation,
 		Mismatches:       mismatchesToAny(mismatches),
 	}
 	if err := s.jsonl.Write(result); err != nil {
