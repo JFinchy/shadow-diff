@@ -138,6 +138,12 @@ func (c *Config) Validate() error {
 	if c.Safety.AllowMutations && c.Safety.DryRunHeader == "" {
 		return fmt.Errorf("safety.dry_run_header: required when safety.allow_mutations is true")
 	}
+	if c.Safety.DryRunHeader != "" &&
+		(len(c.Safety.DryRunHeader) > 128 || !validHeaderName(c.Safety.DryRunHeader)) {
+		// An invalid header name would be silently dropped by the transport,
+		// sending unmarked shadow writes; reject at config time (exit 2).
+		return fmt.Errorf("safety.dry_run_header: must be a valid HTTP header name (got %q)", c.Safety.DryRunHeader)
+	}
 	if c.Diff.FloatTolerance < 0 {
 		return fmt.Errorf("diff.float_tolerance: must be >= 0, got %g", c.Diff.FloatTolerance)
 	}

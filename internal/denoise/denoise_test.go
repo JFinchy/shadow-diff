@@ -178,3 +178,17 @@ func TestNoFalseSortAcrossRecords(t *testing.T) {
 		t.Fatalf("false sort_by across records: %+v", res.SortBy)
 	}
 }
+
+// A single record larger than the historical 4MB scanner cap (the proxy can
+// legitimately emit two full response bodies on one line) must parse.
+func TestAnalyzeOversizedLine(t *testing.T) {
+	big := strings.Repeat("x", 5<<20)
+	line := fmt.Sprintf(`{"mismatches":[{"path":"$.blob","kind":"value_diff","primary_val":%q,"shadow_val":%q}]}`, big, big)
+	res, err := Analyze(strings.NewReader(line+"\n"), 0.80, 3)
+	if err != nil {
+		t.Fatalf("oversized JSONL line must parse: %v", err)
+	}
+	if res.Records != 1 {
+		t.Fatalf("records = %d, want 1", res.Records)
+	}
+}

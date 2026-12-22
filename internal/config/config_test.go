@@ -156,6 +156,19 @@ safety:
 			wantSub: "dry_run_header",
 		},
 		{
+			// An invalid header name would be silently dropped by the HTTP
+			// transport, sending unmarked shadow writes — reject at exit 2.
+			name: "invalid dry_run_header name",
+			yaml: `
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+safety:
+  allow_mutations: true
+  dry_run_header: "Bad Header!"
+`,
+			wantSub: "dry_run_header",
+		},
+		{
 			name: "bad scheme",
 			yaml: `
 primary_url: "ftp://a.example.com"

@@ -1,7 +1,9 @@
 package gate
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/your-org/shadow-diff/internal/scorecard"
 )
@@ -86,5 +88,61 @@ func TestRouteMatchesBarePath(t *testing.T) {
 	res := Evaluate(s, Options{MinSamples: 50, Routes: []string{"/invoices"}})
 	if !res.Ready {
 		t.Fatalf("bare path /invoices should match GET /invoices/:id: %v", res.Reasons)
+	}
+}
+
+func TestGateSinceFailsStaleRoute(t *testing.T) {
+	now := time.Now()
+	s := sc(scorecard.RouteStats{
+		Route: "GET /invoices/:id", Samples: 100, Matched: 100,
+		LastSampleAt: now.Add(-48 * time.Hour),
+	})
+	res := Evaluate(s, Options{
+		MinSamples: 50, MaxMismatchRate: 0, Since: now.Add(-24 * time.Hour),
+	})
+	if res.Ready {
+		t.Fatal("route with only stale samples must fail -since")
+	}
+	found := false
+	for _, r := range res.Reasons {
+		if strings.Contains(r, "stale") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("reasons = %v, want stale reason", res.Reasons)
+	}
+}
+
+func TestGateSincePassesFreshRoute(t *testing.T) {
+	now := time.Now()
+	s := sc(scorecard.RouteStats{
+		Route: "GET /invoices/:id", Samples: 100, Matched: 100,
+		LastSampleAt: now.Add(-time.Hour),
+	})
+	res := Evaluate(s, Options{
+		MinSamples: 50, MaxMismatchRate: 0, Since: now.Add(-24 * time.Hour),
+	})
+	if !res.Ready {
+		t.Fatalf("fresh route should be ready: %v", res.Reasons)
+	}
+}
+
+// The fail-open hole: a fresh route must not mask an in-scope stale route
+// that -since silently dropped after the require-all check.
+func TestGateSinceDoesNotDropStaleRouteBesideFreshOne(t *testing.T) {
+	now := time.Now()
+	s := sc(
+		scorecard.RouteStats{Route: "GET /fresh", Samples: 100, Matched: 100, LastSampleAt: now.Add(-time.Hour)},
+		scorecard.RouteStats{Route: "GET /stale", Samples: 100, Matched: 100, LastSampleAt: now.Add(-72 * time.Hour)},
+	)
+	res := Evaluate(s, Options{
+		MinSamples: 50, MaxMismatchRate: 0, Since: now.Add(-24 * time.Hour),
+	})
+	if res.Ready {
+		t.Fatal("stale in-scope route must not be silently dropped by -since")
+	}
+	if len(res.Failing) != 1 || res.Failing[0] != "GET /stale" {
+		t.Fatalf("failing = %v, want [GET /stale]", res.Failing)
 	}
 }

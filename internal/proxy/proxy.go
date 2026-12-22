@@ -121,6 +121,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Fail-closed fast path: non-GET/HEAD can never be shadowed unless both
 	// allow_mutations and dry_run_header are configured. Stream without capture.
 	if !readOnly && (!s.allowMut || s.dryRunHeader == "") {
+		s.metrics.Inc(telemetry.CounterShadowSkipped, 1)
 		s.primary.ServeHTTP(w, r)
 		return
 	}
@@ -166,6 +167,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Eligibility (method already OK for mutations path; includes GraphQL,
 	// sampling, circuit breaker). If not shadowing, skip the tee entirely.
 	if ok, reason := s.guard.ShouldShadow(r, reqBody); !ok {
+		s.metrics.Inc(telemetry.CounterShadowSkipped, 1)
 		if reason != safety.ReasonNotSampled && reason != safety.ReasonCircuitOpen {
 			s.log.Debug("shadow skipped", "reason", reason, "method", r.Method, "path", r.URL.Path)
 		}
@@ -200,6 +202,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// P5.3 side-effect census: non-GET/HEAD or GraphQL mutation payloads.
+	// The dry-run marker itself is verified by the pool at dispatch time
+	// (fail-closed: unmarked writes are never sent and are recorded as
+	// dry_run_violation there).
 	writeAttempt := false
 	if s.allowMut {
 		m := strings.ToUpper(r.Method)
@@ -209,15 +214,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAttempt = true
 		}
 	}
-	// Dry-run contract: must be configured AND present on the outgoing request.
-	// (Config requires dry_run_header when allow_mutations; still verify the
-	// header actually made it onto the shadow request before enqueue.)
-	dryRunViolation := false
-	if writeAttempt {
-		if s.dryRunHeader == "" || shadowReq.Header.Get(s.dryRunHeader) == "" {
-			dryRunViolation = true
-		}
-	}
 
 	rid := fmt.Sprintf("%d", s.requestID.Add(1))
 	if v := r.Header.Get("X-Request-Id"); v != "" && len(v) <= 128 {
@@ -225,28 +221,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.pool.Enqueue(&shadowJob{
-		req:             shadowReq,
-		body:            reqBody,
-		prim:            prim,
-		enqueuedAt:      time.Now(),
-		requestID:       rid,
-		traceID:         traceID,
-		primaryLat:      primaryLatency,
-		method:          r.Method,
-		path:            r.URL.Path,
-		writeAttempt:    writeAttempt,
-		dryRunViolation: dryRunViolation,
+		req:          shadowReq,
+		body:         reqBody,
+		prim:         prim,
+		enqueuedAt:   time.Now(),
+		requestID:    rid,
+		traceID:      traceID,
+		primaryLat:   primaryLatency,
+		method:       r.Method,
+		path:         r.URL.Path,
+		writeAttempt: writeAttempt,
+		dryRunHeader: s.dryRunHeader,
 	}) {
 		// Pool full or closed: this goroutine still owns the capture.
 		releaseCapture(prim)
 		return
-	}
-	// Count only after the job is actually queued (matches scorecard/JSONL).
-	if writeAttempt {
-		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
-		if dryRunViolation {
-			s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
-		}
 	}
 }
 
@@ -343,6 +332,33 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 	if prim == nil {
 		return
 	}
+	// Contract breach recorded by the pool at dispatch time: the shadow write
+	// was never sent because the dry-run marker was missing. Persist it so the
+	// scorecard/gate see the violation; never dispatch unmarked writes.
+	if job.dryRunViolation {
+		s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
+		if err := s.jsonl.Write(&telemetry.DiffResult{
+			RequestID:        job.requestID,
+			TraceID:          job.traceID,
+			Method:           job.method,
+			Path:             job.path,
+			PrimaryStatus:    prim.Status,
+			ShadowStatus:     0,
+			QueueWaitMS:      time.Since(job.enqueuedAt).Milliseconds(),
+			PrimaryLatencyMS: job.primaryLat.Milliseconds(),
+			WriteAttempt:     true,
+			DryRunViolation:  true,
+			Mismatches:       []any{},
+		}); err != nil {
+			s.log.Error("jsonl write failed", "err", err)
+		}
+		return
+	}
+	// Count write attempts when the job actually reaches dispatch (matches
+	// scorecard write_attempt records; dropped jobs never get here).
+	if job.writeAttempt {
+		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
+	}
 	if shadowErr != nil || shadowStatus == 0 {
 		return // transport failure already fed the breaker; no body to diff
 	}
@@ -430,12 +446,27 @@ func decodeByContentEncoding(body []byte, contentEncoding string) []byte {
 
 const maxDecodeBytes = 16 << 20 // 16MB decode ceiling (defense in depth)
 
+// maxEmittedValueBytes caps a single mismatch value written to JSONL. Leaves
+// can be as large as max_body_bytes; truncating at emit keeps one record
+// proportionate to the response instead of duplicating multi-MB blobs.
+const maxEmittedValueBytes = 64 << 10 // 64KB
+
 func mismatchesToAny(in []diff.Mismatch) []any {
 	out := make([]any, len(in))
 	for i, m := range in {
+		m.PrimaryVal = truncateEmitted(m.PrimaryVal)
+		m.ShadowVal = truncateEmitted(m.ShadowVal)
 		out[i] = m
 	}
 	return out
+}
+
+func truncateEmitted(v any) any {
+	s, ok := v.(string)
+	if !ok || len(s) <= maxEmittedValueBytes {
+		return v
+	}
+	return s[:maxEmittedValueBytes] + "…[truncated]"
 }
 
 func singleJoiningSlash(a, b string) string {

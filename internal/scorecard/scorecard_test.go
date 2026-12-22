@@ -1,6 +1,7 @@
 package scorecard
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -67,5 +68,19 @@ func TestP95(t *testing.T) {
 	}
 	if got := p95(ds); got < 95 || got > 100 {
 		t.Errorf("p95 = %d", got)
+	}
+}
+
+// Lines the proxy can legally emit (mismatch values up to the body caps)
+// exceed the old 4MB scanner buffer; Build must not abort on them.
+func TestBuildOversizedLine(t *testing.T) {
+	big := strings.Repeat("y", 5<<20)
+	line := fmt.Sprintf(`{"method":"GET","path":"/blob","primary_latency_ms":1,"shadow_latency_ms":1,"latency_delta_ms":0,"mismatches":[{"path":"$.b","kind":"value_diff","primary_val":%q,"shadow_val":%q}]}`, big, big)
+	s, err := Build(strings.NewReader(line + "\n"))
+	if err != nil {
+		t.Fatalf("oversized JSONL line must parse: %v", err)
+	}
+	if len(s.Routes) != 1 || s.Routes[0].Samples != 1 {
+		t.Fatalf("routes = %+v, want 1 sample", s.Routes)
 	}
 }

@@ -22,7 +22,8 @@ type shadowJob struct {
 	method          string
 	path            string
 	writeAttempt    bool
-	dryRunViolation bool
+	dryRunHeader    string // marker required on write attempts; "" when N/A
+	dryRunViolation bool   // set by the worker when the marker is missing
 }
 
 // Pool is a fixed-size worker pool that dispatches shadow requests without
@@ -145,6 +146,16 @@ func (p *Pool) worker() {
 
 func (p *Pool) dispatch(job *shadowJob) {
 	defer releaseCapture(job.prim)
+
+	// Fail-closed at the dispatch boundary: never send a shadow write unless
+	// the dry-run marker is actually present on the outgoing request. The
+	// check runs here (not at enqueue) so it sees the final header set and
+	// would catch anything that strips or invalidates the marker.
+	if job.writeAttempt && (job.dryRunHeader == "" || job.req.Header.Get(job.dryRunHeader) == "") {
+		job.dryRunViolation = true
+		p.onResult(job, 0, nil, nil, 0)
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
 	defer cancel()

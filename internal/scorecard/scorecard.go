@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
 // RouteStats is one collapsed route's readiness row.
@@ -57,7 +59,7 @@ type Observation struct {
 func Build(r io.Reader) (*Scorecard, error) {
 	byRoute := map[string]*routeAccum{}
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), telemetry.MaxJSONLLineBytes)
 	lineNo := 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -191,9 +193,14 @@ type routeAccum struct {
 
 func (a *routeAccum) add(obs Observation) {
 	a.samples++
-	if len(obs.Mismatches) == 0 {
+	switch {
+	case obs.DryRunViolation:
+		// A dry-run contract breach is a dirty observation even though no
+		// shadow body was compared (the write was never dispatched).
+		a.mismatched++
+	case len(obs.Mismatches) == 0:
 		a.matched++
-	} else {
+	default:
 		a.mismatched++
 		for _, m := range obs.Mismatches {
 			if mm, ok := m.(map[string]any); ok {

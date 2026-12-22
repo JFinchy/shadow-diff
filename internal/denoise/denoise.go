@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
 // Thresholds for promoting a path into a suggested rule.
@@ -108,8 +110,9 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 	orderVotes := map[string]map[string]*orderVote{}
 
 	sc := bufio.NewScanner(r)
-	// Mismatch lines can be large; raise the token cap.
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	// Mismatch lines can carry two full response bodies; use the producer's
+	// line-size ceiling instead of a 4MB default that legal output exceeds.
+	sc.Buffer(make([]byte, 0, 64*1024), telemetry.MaxJSONLLineBytes)
 
 	lineNo := 0
 	for sc.Scan() {

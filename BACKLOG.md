@@ -23,8 +23,9 @@ a log-scraping exercise.
 - [x] **P5.1 — Per-Route Parity Scorecard (`shadow-diff scorecard`):**
   Aggregate JSONL + in-memory counters into a per-route readiness table:
   `route`, `samples`, `matched`, `mismatched`, `mismatch_rate`, `p95_latency_delta_ms`,
-  `last_sample_at`, `top_mismatch_paths`. Persist incrementally to
-  `output.scorecard_path` (JSON or Markdown) alongside `jsonl_path`; CLI can
+  `last_sample_at`, `top_mismatch_paths`. Persist to
+  `output.scorecard_path` (JSON) on graceful shutdown (SIGINT/SIGTERM flushes
+  via `srv.Close`); CLI can
   also recompute from a JSONL corpus (`scorecard ./mismatches.jsonl`).
   Design notes:
   - Key by `(method, path template)` — collapse `/invoices/1` and `/invoices/2`

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,7 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
@@ -199,6 +202,8 @@ func serve(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	// Close waits for in-flight shadow jobs and writes output.scorecard_path;
+	// it must run on every exit path (including SIGINT/SIGTERM).
 	defer srv.Close()
 
 	httpSrv := &http.Server{
@@ -206,13 +211,37 @@ func serve(cfg *config.Config) error {
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	// Install the signal handler before the listener starts so a signal can
+	// never hit the default terminate action while serve is running.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- httpSrv.ListenAndServe() }()
+
 	fmt.Fprintf(os.Stderr, "shadow-diff proxy listening on %s → primary=%s shadow=%s\n",
 		cfg.Listen, cfg.PrimaryURL, cfg.ShadowURL)
-	err = httpSrv.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case sig := <-sigCh:
+		fmt.Fprintf(os.Stderr, "received %v; shutting down (scorecard will be flushed)\n", sig)
+		// Drain in-flight requests, then return so deferred srv.Close waits
+		// for shadow workers and persists the scorecard.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "shutdown: %v\n", err)
+			_ = httpSrv.Close()
+		}
 		return nil
 	}
-	return err
 }
 
 func usage() {

@@ -705,3 +705,232 @@ func TestScorecardPathWrittenOnClose(t *testing.T) {
 		t.Fatalf("scorecard content: %s", data)
 	}
 }
+
+// Real shadow POST coverage: allow_mutations + dry_run_header must dispatch
+// the write with the marker present, record write_attempt, and count it.
+func TestShadowPOSTDispatchedWithDryRunMarker(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+
+	type seen struct {
+		method string
+		marker string
+		body   string
+	}
+	seenCh := make(chan seen, 1)
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		select {
+		case seenCh <- seen{method: r.Method, marker: r.Header.Get("X-Shadow-Dry-Run"), body: string(b)}:
+		default:
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Safety.AllowMutations = true
+	cfg.Safety.DryRunHeader = "X-Shadow-Dry-Run"
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	resp, err := http.Post(ps.URL+"/invoices", "application/json", strings.NewReader(`{"amount":10}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("primary status = %d, want 200", resp.StatusCode)
+	}
+
+	var got seen
+	select {
+	case got = <-seenCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shadow POST never dispatched")
+	}
+	if got.method != http.MethodPost {
+		t.Errorf("shadow method = %s, want POST", got.method)
+	}
+	if got.marker != "true" {
+		t.Errorf("dry-run marker = %q, want true", got.marker)
+	}
+	if got.body != `{"amount":10}` {
+		t.Errorf("shadow body = %q", got.body)
+	}
+
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && strings.Contains(string(data), "write_attempt") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(data), `"write_attempt":true`) {
+		t.Fatalf("expected write_attempt in JSONL, got %s", data)
+	}
+	if strings.Contains(string(data), "dry_run_violation") {
+		t.Fatalf("unexpected dry_run_violation: %s", data)
+	}
+	if n := srv.Metrics().Get(telemetry.CounterSideEffectDispatched); n < 1 {
+		t.Errorf("dispatched counter = %d, want >= 1", n)
+	}
+	if n := srv.Metrics().Get(telemetry.CounterDryRunMissing); n != 0 {
+		t.Errorf("dry_run_missing counter = %d, want 0", n)
+	}
+}
+
+// Fail-closed dispatch: a write attempt missing its dry-run marker must never
+// reach the shadow upstream and must be reported as a violation.
+func TestPoolFailsClosedOnMissingDryRunMarker(t *testing.T) {
+	var hits atomic.Int32
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer shadow.Close()
+
+	pool := NewPool(1, time.Second, &http.Client{})
+	defer pool.Close()
+
+	got := make(chan *shadowJob, 1)
+	pool.onResult = func(job *shadowJob, status int, body []byte, err error, d time.Duration) {
+		got <- job
+	}
+
+	req, err := http.NewRequest(http.MethodPost, shadow.URL+"/pay", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Marker intentionally absent from the outgoing request.
+	job := &shadowJob{
+		req:          req,
+		enqueuedAt:   time.Now(),
+		method:       http.MethodPost,
+		path:         "/pay",
+		writeAttempt: true,
+		dryRunHeader: "X-Shadow-Dry-Run",
+	}
+	if !pool.Enqueue(job) {
+		t.Fatal("enqueue failed")
+	}
+
+	select {
+	case j := <-got:
+		if !j.dryRunViolation {
+			t.Fatal("expected dry_runViolation to be set")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("onResult never called")
+	}
+	time.Sleep(100 * time.Millisecond) // give an (incorrect) dispatch time to land
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("shadow received %d unmarked write(s), want 0", n)
+	}
+}
+
+// Oversized mismatch values are truncated at emit so one JSONL record stays
+// proportionate to the response instead of duplicating multi-MB blobs.
+func TestMismatchValuesTruncatedInJSONL(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	bigA := strings.Repeat("a", 100<<10)
+	bigB := strings.Repeat("b", 100<<10)
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"blob":%q}`, bigA)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"blob":%q}`, bigB)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	resp, err := http.Get(ps.URL + "/blob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && strings.Contains(string(data), "value_diff") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(data), "[truncated]") {
+		t.Fatalf("expected truncated value marker in JSONL (%d bytes)", len(data))
+	}
+	if len(data) > 200<<10 {
+		t.Fatalf("JSONL record = %d bytes, want < 200KB after truncation", len(data))
+	}
+}
+
+// A dry-run violation reported by the pool must increment the counter and
+// land in JSONL so the scorecard/gate see it (P5.3 AC).
+func TestEmitResultRecordsDryRunViolation(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.emitResult(&shadowJob{
+		enqueuedAt:      time.Now(),
+		requestID:       "1",
+		method:          http.MethodPost,
+		path:            "/pay",
+		writeAttempt:    true,
+		dryRunViolation: true,
+		prim:            &capture{Status: http.StatusOK, Header: http.Header{}, Body: []byte(`{}`)},
+	}, 0, nil, nil, 0)
+
+	if n := srv.Metrics().Get(telemetry.CounterDryRunMissing); n != 1 {
+		t.Fatalf("dry_run_missing counter = %d, want 1", n)
+	}
+	srv.Close() // flush JSONL
+
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"dry_run_violation":true`) {
+		t.Fatalf("missing violation record: %s", data)
+	}
+	if !strings.Contains(string(data), `"write_attempt":true`) {
+		t.Fatalf("missing write_attempt: %s", data)
+	}
+}

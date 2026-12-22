@@ -38,6 +38,12 @@ const (
 	CounterDryRunMissing        = "shadow.side_effect.dry_run_missing"
 )
 
+// MaxJSONLLineBytes bounds one JSONL record when parsing. The proxy can
+// legitimately emit a line carrying mismatch values from two decoded bodies
+// (each capped by max_body_bytes and the 16MB gzip decode ceiling), so the
+// historical 4MB scanner cap aborted denoise/scorecard/gate on legal input.
+const MaxJSONLLineBytes = 64 << 20 // 64MB
+
 // Metrics is a minimal counter registry (OTLP export lands with the OTel SDK
 // wiring; names and cardinality match the PRD).
 type Metrics struct {

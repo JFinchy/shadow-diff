@@ -1,11 +1,20 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/your-org/shadow-diff/internal/config"
 )
 
 func TestRunUnknownCommand(t *testing.T) {
@@ -38,7 +47,8 @@ func TestRunProxyMissingConfigFile(t *testing.T) {
 	}
 }
 
-// Valid-config serve() blocks on ListenAndServe; covered by proxy package tests.
+// Valid-config serve() behavior (blocking serve + SIGINT shutdown) is covered
+// by TestServeGracefulShutdownWritesScorecard below.
 
 func TestRunVersion(t *testing.T) {
 	if code := run([]string{"version"}); code != exitOK {
@@ -126,5 +136,95 @@ func TestRunScorecardAndGate(t *testing.T) {
 	code = run([]string{"gate", "-min-samples", "50", "-routes", "GET /invoices/:id", cleanPath})
 	if code != exitOK {
 		t.Errorf("clean gate exit = %d, want 0", code)
+	}
+}
+
+// serve() must shut down on SIGINT and flush output.scorecard_path via
+// deferred srv.Close, instead of blocking forever in ListenAndServe.
+func TestServeGracefulShutdownWritesScorecard(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer shadow.Close()
+
+	// Reserve a port: http.Server gives no feedback for Addr ":0".
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		Listen:     addr,
+		PrimaryURL: primary.URL,
+		ShadowURL:  shadow.URL,
+		Safety: config.Safety{
+			SampleRate:          1.0,
+			ShadowTimeoutMS:     500,
+			MaxBodyBytes:        512 * 1024,
+			MaxConcurrentShadow: 4,
+		},
+		Output: config.Output{
+			JSONLPath:     filepath.Join(dir, "m.jsonl"),
+			ScorecardPath: filepath.Join(dir, "scorecard.json"),
+			TraceHeader:   config.DefaultTraceHeader,
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- serve(cfg) }()
+
+	// serve installs its signal handler before ListenAndServe starts, so once
+	// the port accepts connections a SIGINT is guaranteed to be caught.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, err := net.Dial("tcp", addr)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("serve never started listening")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	resp, err := http.Get("http://" + addr + "/x")
+	if err != nil {
+		t.Fatalf("request through proxy: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error after SIGINT: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not shut down on SIGINT")
+	}
+
+	data, err := os.ReadFile(cfg.Output.ScorecardPath)
+	if err != nil {
+		t.Fatalf("scorecard not written on shutdown: %v", err)
+	}
+	var sc struct {
+		Total int `json:"total_samples"`
+	}
+	if err := json.Unmarshal(data, &sc); err != nil {
+		t.Fatalf("scorecard JSON invalid: %v", err)
+	}
+	if sc.Total < 1 {
+		t.Fatalf("scorecard total_samples = %d, want >= 1", sc.Total)
 	}
 }

@@ -86,11 +86,26 @@ func Evaluate(sc *scorecard.Scorecard, opts Options) Result {
 	}
 
 	if !opts.Since.IsZero() {
-		var filtered []scorecard.RouteStats
+		var filtered, stale []scorecard.RouteStats
 		for _, r := range scope {
-			if r.LastSampleAt.IsZero() || !r.LastSampleAt.Before(opts.Since) {
+			switch {
+			case r.LastSampleAt.IsZero():
+				// Unknown timestamp: keep (fail closed on missing metadata).
+				filtered = append(filtered, r)
+			case r.LastSampleAt.Before(opts.Since):
+				stale = append(stale, r)
+			default:
 				filtered = append(filtered, r)
 			}
+		}
+		// Routes in scope with only stale data must fail as insufficient
+		// data — silently dropping them would let the gate pass with zero
+		// fresh samples for a required route.
+		for _, r := range stale {
+			res.Ready = false
+			msg := fmt.Sprintf("%s: no samples since %s (stale)", r.Route, opts.Since.Format(time.RFC3339))
+			res.Reasons = append(res.Reasons, msg)
+			res.Failing = append(res.Failing, r.Route)
 		}
 		scope = filtered
 	}
