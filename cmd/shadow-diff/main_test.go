@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,5 +48,34 @@ func TestRunVersion(t *testing.T) {
 func TestRunDenoiseUsage(t *testing.T) {
 	if code := run([]string{"denoise"}); code != exitConfig {
 		t.Errorf("run() = %d, want %d", code, exitConfig)
+	}
+}
+
+func TestRunDenoiseEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m.jsonl")
+	// 3 timestamp noise lines (min-count default 3)
+	body := ""
+	for i := 0; i < 3; i++ {
+		body += `{"mismatches":[{"path":"$.updated_at","kind":"value_diff","primary_val":"2024-01-01T00:00:00Z","shadow_val":"2024-01-01T00:00:01Z"}]}` + "\n"
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Capture stdout
+	old := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	code := run([]string{"denoise", path})
+	w.Close()
+	os.Stdout = old
+	out := make([]byte, 4096)
+	n, _ := r.Read(out)
+	got := string(out[:n])
+	if code != exitOK {
+		t.Fatalf("exit = %d, want 0; out=%s", code, got)
+	}
+	if !strings.Contains(got, "ignore_paths") || !strings.Contains(got, "updated_at") {
+		t.Fatalf("denoise output missing rules: %s", got)
 	}
 }

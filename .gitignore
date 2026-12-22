@@ -26,3 +26,7 @@ go.work.sum
 # Runtime output
 mismatches.jsonl
 shadow.yaml
+
+# Coverage
+cover.out
+*.coverprofile

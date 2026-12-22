@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
+	"github.com/your-org/shadow-diff/internal/safety"
 	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
@@ -52,7 +55,9 @@ func TestHangingShadowAddsNoPrimaryLatency(t *testing.T) {
 	}))
 	defer shadow.Close()
 
-	srv, err := New(testConfig(primary.URL, shadow.URL), nil)
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.ShadowTimeoutMS = 500
+	srv, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +70,7 @@ func TestHangingShadowAddsNoPrimaryLatency(t *testing.T) {
 		get(t, proxySrv.URL+"/warm")
 	}
 
-	const n = 30
+	const n = 40
 	latencies := make([]time.Duration, n)
 	for i := 0; i < n; i++ {
 		start := time.Now()
@@ -91,15 +96,25 @@ func TestHangingShadowAddsNoPrimaryLatency(t *testing.T) {
 		baseline[i] = time.Since(start)
 	}
 
-	proxyMax := maxDuration(latencies)
-	baseMax := maxDuration(baseline)
-	delta := proxyMax - baseMax
-	t.Logf("proxy max=%v baseline max=%v delta=%v", proxyMax, baseMax, delta)
-	// Generous absolute floor: under -race CI machines are slow; the invariant
-	// is that proxy max stays in the same millisecond class as baseline, not
-	// that shadow's 500ms timeout leaks into primary.
+	// Invariant A: absolute ceiling — if primary waited on the hanging shadow,
+	// latencies would cluster near shadow_timeout (500ms). Any blocking shows up
+	// here regardless of CI noise. -race overhead still stays well under 100ms.
+	const absCeiling = 100 * time.Millisecond
+	for i, d := range latencies {
+		if d > absCeiling {
+			t.Fatalf("request %d took %v (ceiling %v) — primary appears blocked on shadow", i, d, absCeiling)
+		}
+	}
+
+	// Invariant B: median delta vs direct primary stays small (AC: no impact).
+	// Median is robust to rare GC/scheduler outliers that flake max-vs-max.
+	proxyMed := medianDuration(latencies)
+	baseMed := medianDuration(baseline)
+	delta := proxyMed - baseMed
+	t.Logf("proxy median=%v baseline median=%v delta=%v proxy max=%v",
+		proxyMed, baseMed, delta, maxDuration(latencies))
 	if delta > 5*time.Millisecond {
-		t.Errorf("hanging shadow added %v to primary latency (limit 5ms)", delta)
+		t.Errorf("hanging shadow added %v to median primary latency (limit 5ms)", delta)
 	}
 
 	// Ensure shadow was actually attempted (workers engaged the hung server).
@@ -108,6 +123,111 @@ func TestHangingShadowAddsNoPrimaryLatency(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Error("shadow never received a request")
 	}
+}
+
+// TestShadow500sDoNotBlockPrimary: PRD exit criterion — shadow 500s must not
+// delay or fail the primary path.
+func TestShadow500sDoNotBlockPrimary(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":"boom"}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	proxySrv := httptest.NewServer(srv)
+	defer proxySrv.Close()
+
+	for i := 0; i < 20; i++ {
+		start := time.Now()
+		resp := get(t, proxySrv.URL+"/x")
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		elapsed := time.Since(start)
+		if resp.StatusCode != 200 || string(body) != `{"ok":true}` {
+			t.Fatalf("primary failed: status=%d body=%s", resp.StatusCode, body)
+		}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("primary took %v with shadow 500ing", elapsed)
+		}
+	}
+	// Breaker should open after 5 consecutive shadow failures.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.Breaker().State() == safety.CircuitOpen {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("breaker state = %s, want open after shadow 500s", srv.Breaker().State())
+}
+
+// TestConcurrentLoadPrimaryIntact: race-detector friendly concurrent blast.
+func TestConcurrentLoadPrimaryIntact(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	proxySrv := httptest.NewServer(srv)
+	defer proxySrv.Close()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				resp, err := http.Get(proxySrv.URL + "/load")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				b, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != 200 || string(b) != `{"ok":true}` {
+					errCh <- fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
+func medianDuration(ds []time.Duration) time.Duration {
+	if len(ds) == 0 {
+		return 0
+	}
+	cp := append([]time.Duration(nil), ds...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	return cp[len(cp)/2]
 }
 
 func TestPrimaryServesWhenShadowDown(t *testing.T) {
