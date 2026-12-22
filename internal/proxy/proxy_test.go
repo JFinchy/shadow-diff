@@ -537,8 +537,8 @@ func TestSanitizeTraceID(t *testing.T) {
 	if got := sanitizeTraceID("ok-Trace_1.a:b"); got != "ok-Trace_1.a:b" {
 		t.Errorf("got %q", got)
 	}
-	if got := sanitizeTraceID("bad\nInjected: x"); strings.ContainsAny(got, "\n:") && !strings.Contains(got, "ok") {
-		// colon is allowed in our set; newline must be stripped
+	if got := sanitizeTraceID("bad\nInjected: x"); strings.Contains(got, "\n") {
+		t.Errorf("newline must be stripped: %q", got)
 	}
 	if got := sanitizeTraceID("has\nnewline"); strings.Contains(got, "\n") {
 		t.Errorf("newline not stripped: %q", got)
@@ -994,7 +994,7 @@ func TestPoolWorkerSurvivesPanic(t *testing.T) {
 	pool := NewPool(1, time.Second, &http.Client{})
 	defer pool.Close()
 	var panics atomic.Int32
-	pool.onPanic = func(any) { panics.Add(1) }
+	pool.onPanic = func(*shadowJob, any) { panics.Add(1) }
 	pool.onResult = func(*shadowJob, int, []byte, error, time.Duration) { panic("boom") }
 
 	enqueue := func() {
@@ -1076,5 +1076,159 @@ func TestCloseSurfacesScorecardError(t *testing.T) {
 	// Idempotent: second Close returns the same error, no panic.
 	if err := srv.Close(); err == nil {
 		t.Fatal("second Close must still return the error")
+	}
+}
+
+// Compare's exact-count marker followed by an appended status diff must pass
+// through mismatchesToAny untouched (no re-truncation, count preserved).
+func TestMismatchRecordKeepsCompareMarkerWithStatusDiff(t *testing.T) {
+	in := make([]diff.Mismatch, 0, maxMismatchesPerRecord+2)
+	for i := 0; i < maxMismatchesPerRecord; i++ {
+		in = append(in, diff.Mismatch{Path: fmt.Sprintf("$.a[%d]", i), Kind: diff.KindValueDiff, PrimaryVal: 1, ShadowVal: 2})
+	}
+	in = append(in, diff.Mismatch{Path: "$", Kind: diff.KindTruncated, PrimaryVal: "…[+5000 more mismatches]", ShadowVal: nil})
+	in = append(in, diff.Mismatch{Path: "$.status", Kind: diff.KindStatusDiff, PrimaryVal: 200, ShadowVal: 500})
+
+	out := mismatchesToAny(in)
+	if len(out) != maxMismatchesPerRecord+2 {
+		t.Fatalf("len = %d, want %d (marker + status preserved)", len(out), maxMismatchesPerRecord+2)
+	}
+	marker, ok := out[maxMismatchesPerRecord].(diff.Mismatch)
+	if !ok || marker.Kind != diff.KindTruncated || marker.PrimaryVal != "…[+5000 more mismatches]" {
+		t.Fatalf("marker lost or rewritten: %#v", out[maxMismatchesPerRecord])
+	}
+	last, ok := out[len(out)-1].(diff.Mismatch)
+	if !ok || last.Kind != diff.KindStatusDiff {
+		t.Fatalf("status diff dropped: %#v", out[len(out)-1])
+	}
+}
+
+// A panicking observation must still leave a dirty JSONL record so the gate
+// cannot pass on successes alone (fail closed on missing evidence).
+func TestHandleWorkerPanicWritesRecord(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := &shadowJob{
+		enqueuedAt:   time.Now(),
+		requestID:    "7",
+		method:       http.MethodGet,
+		path:         "/invoices",
+		writeAttempt: false,
+		prim:         &capture{Status: http.StatusOK, Header: http.Header{}, Body: []byte(`{"ok":true}`)},
+	}
+	srv.handleWorkerPanic(job, "boom")
+	srv.Close()
+
+	if n := srv.Metrics().Get(telemetry.CounterWorkerPanic); n != 1 {
+		t.Fatalf("worker_panic counter = %d, want 1", n)
+	}
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"shadow_error"`) || !strings.Contains(string(data), `"worker_panic"`) {
+		t.Fatalf("panic record missing: %s", data)
+	}
+
+	// Second panic for the same job must not duplicate the record.
+	srv.handleWorkerPanic(job, "boom again")
+	srv2data, _ := os.ReadFile(jsonlPath)
+	if c := strings.Count(string(srv2data), `"request_id":"7"`); c != 1 {
+		t.Fatalf("record count = %d, want 1", c)
+	}
+}
+
+// onFailure must fire exactly once per failed job even when onResult panics
+// after the breaker was already notified (breaker opens at 5, not 3).
+func TestPoolFailureNotDoubleReportedOnPanic(t *testing.T) {
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	// Close immediately so client.Do fails with connection refused.
+	shadow.Close()
+
+	pool := NewPool(1, time.Second, &http.Client{})
+	defer pool.Close()
+	var failures atomic.Int32
+	pool.onFailure = func() { failures.Add(1) }
+	pool.onResult = func(*shadowJob, int, []byte, error, time.Duration) { panic("after-failure") }
+
+	req, err := http.NewRequest(http.MethodGet, shadow.URL+"/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pool.Enqueue(&shadowJob{req: req, enqueuedAt: time.Now(), method: http.MethodGet, path: "/x"}) {
+		t.Fatal("enqueue failed")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for failures.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // window for a hypothetical double-report
+	if n := failures.Load(); n != 1 {
+		t.Fatalf("onFailure calls = %d, want exactly 1", n)
+	}
+}
+
+// Truncated captures (response > max_body_bytes) must skip the diff instead
+// of recording a permanent false-dirty.
+func TestEmitResultSkipsTruncatedBodies(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Primary side truncated.
+	srv.emitResult(&shadowJob{
+		enqueuedAt: time.Now(), requestID: "1", method: http.MethodGet, path: "/big",
+		prim: &capture{Status: 200, Header: http.Header{}, Body: []byte(`{"a":1`), Truncated: true},
+	}, 200, []byte(`{"a":1}`), nil, time.Millisecond)
+	// Shadow side truncated.
+	srv.emitResult(&shadowJob{
+		enqueuedAt: time.Now(), requestID: "2", method: http.MethodGet, path: "/big",
+		shadowTruncated: true,
+		prim:            &capture{Status: 200, Header: http.Header{}, Body: []byte(`{"a":1}`)},
+	}, 200, []byte(`{"a":1,"b":2`), nil, time.Millisecond)
+	srv.Close()
+
+	if n := srv.Metrics().Get(telemetry.CounterDiffSkippedTruncated); n != 2 {
+		t.Fatalf("skipped_truncated = %d, want 2", n)
+	}
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		// No file content is fine — but the file exists (opened by New).
+		data = nil
+	}
+	if len(data) != 0 {
+		t.Fatalf("truncated bodies must not produce records: %s", data)
+	}
+}
+
+// Non-string mismatch values (objects/arrays) must be truncated too.
+func TestTruncateEmittedNonString(t *testing.T) {
+	obj := map[string]string{"blob": strings.Repeat("z", maxEmittedValueBytes+1000)}
+	out := truncateEmitted(obj)
+	s, ok := out.(string)
+	if !ok {
+		t.Fatalf("got %T, want truncated JSON string", out)
+	}
+	if len(s) > maxEmittedValueBytes+len("…[truncated]") {
+		t.Fatalf("len = %d, want <= %d", len(s), maxEmittedValueBytes+len("…[truncated]"))
+	}
+	if !strings.HasSuffix(s, "…[truncated]") {
+		t.Fatalf("missing truncation marker: %q", s[len(s)-30:])
+	}
+	// Scalars pass through untouched.
+	if got := truncateEmitted(42.5); got != 42.5 {
+		t.Fatalf("scalar modified: %v", got)
 	}
 }

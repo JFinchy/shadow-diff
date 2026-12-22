@@ -84,3 +84,21 @@ func TestBuildOversizedLine(t *testing.T) {
 		t.Fatalf("routes = %+v, want 1 sample", s.Routes)
 	}
 }
+
+// A torn final line (crash mid-write) must not brick the corpus; interior
+// corruption still fails closed.
+func TestBuildSkipsTornFinalLine(t *testing.T) {
+	good := `{"method":"GET","path":"/a","mismatches":[]}` + "\n"
+	s, err := Build(strings.NewReader(good + `{"method":"GET","path":"`)) // torn
+	if err != nil {
+		t.Fatalf("torn final line must be skipped: %v", err)
+	}
+	if len(s.Routes) != 1 || s.Routes[0].Samples != 1 {
+		t.Fatalf("routes = %+v", s.Routes)
+	}
+	// Interior corruption fails.
+	bad := "not-json\n" + good
+	if _, err := Build(strings.NewReader(bad)); err == nil {
+		t.Fatal("interior corruption must fail")
+	}
+}

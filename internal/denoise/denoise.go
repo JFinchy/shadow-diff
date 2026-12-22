@@ -123,7 +123,13 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 		lineNo++
 		var rec Record
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			// Torn final line (crash/disk-full mid-write) is skipped with a
+			// warning; interior corruption still fails closed.
+			if telemetry.HasMoreNonEmpty(sc) {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			fmt.Fprintf(os.Stderr, "warning: skipping unparseable final JSONL line %d (torn write?)\n", lineNo)
+			continue
 		}
 		res.Records++
 

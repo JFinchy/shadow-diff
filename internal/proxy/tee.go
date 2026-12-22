@@ -14,6 +14,9 @@ type capture struct {
 	Status int
 	Header http.Header
 	Body   []byte
+	// Truncated is true when the response exceeded max_body_bytes and Body
+	// holds only a prefix — the JSON is torn and must not be diffed.
+	Truncated bool
 }
 
 // capturePool reuses capture values to limit allocations under load.
@@ -30,6 +33,7 @@ func acquireCapture() *capture {
 	c.Status = 0
 	c.Header = make(http.Header, 8)
 	c.Body = c.Body[:0]
+	c.Truncated = false
 	return c
 }
 
@@ -126,6 +130,9 @@ func (t *cappedTeeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 func (t *cappedTeeWriter) snapshot() *capture {
 	c := t.cap
 	t.cap = nil
+	if c != nil && t.truncated {
+		c.Truncated = true
+	}
 	return c
 }
 

@@ -127,9 +127,39 @@ func TestAnalyzeEmpty(t *testing.T) {
 }
 
 func TestAnalyzeInvalidJSONL(t *testing.T) {
-	_, err := Analyze(strings.NewReader("{not json}\n"), 0, 0)
-	if err == nil {
-		t.Fatal("want error")
+	// A single unparseable line is treated as a torn final line: skipped
+	// with a warning rather than hard-failing the whole corpus.
+	res, err := Analyze(strings.NewReader("{not json}\n"), 0, 0)
+	if err != nil {
+		t.Fatalf("torn final line must be skipped, got error: %v", err)
+	}
+	if res.Records != 0 {
+		t.Fatalf("records = %d, want 0", res.Records)
+	}
+}
+
+func TestAnalyzeInteriorCorruptionFails(t *testing.T) {
+	// Bad line followed by more content = interior corruption → fail closed.
+	body := `{"mismatches":[]}` + "\n" + "{not json}" + "\n" + `{"mismatches":[]}` + "\n"
+	if _, err := Analyze(strings.NewReader(body), 0, 0); err == nil {
+		t.Fatal("interior corrupt line must fail")
+	}
+}
+
+func TestAnalyzeSkipsTornFinalLine(t *testing.T) {
+	// Valid records followed by a partial trailing line (no newline): the
+	// good records must still be analyzed.
+	body := ""
+	for i := 0; i < 3; i++ {
+		body += `{"mismatches":[{"path":"$.a.ts","kind":"value_diff","primary_val":"2024-01-01T00:00:00Z","shadow_val":"2024-01-01T00:00:01Z"}]}` + "\n"
+	}
+	body += `{"mismatches":[{"path":"$.a.ts","kind":"val` // torn
+	res, err := Analyze(strings.NewReader(body), 0.80, 3)
+	if err != nil {
+		t.Fatalf("torn tail must be skipped: %v", err)
+	}
+	if res.Records != 3 {
+		t.Fatalf("records = %d, want 3", res.Records)
 	}
 }
 

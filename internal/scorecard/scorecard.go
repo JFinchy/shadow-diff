@@ -69,7 +69,13 @@ func Build(r io.Reader) (*Scorecard, error) {
 		lineNo++
 		var obs Observation
 		if err := json.Unmarshal([]byte(line), &obs); err != nil {
-			return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			// Torn final line (crash/disk-full mid-write) is skipped with a
+			// warning; interior corruption still fails closed.
+			if telemetry.HasMoreNonEmpty(sc) {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			fmt.Fprintf(os.Stderr, "warning: skipping unparseable final JSONL line %d (torn write?)\n", lineNo)
+			continue
 		}
 		route := TemplateRoute(obs.Method, obs.Path)
 		acc := byRoute[route]

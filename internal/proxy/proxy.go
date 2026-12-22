@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -338,9 +339,38 @@ func (s *Server) Close() error {
 
 // handleWorkerPanic keeps the shadow worker alive after a panic in the async
 // diff path — the primary response must never die with it (AGENTS.md rule 2).
-func (s *Server) handleWorkerPanic(r any) {
+// It also writes a minimal dirty record so a panicking observation cannot
+// vanish from the corpus and let the gate pass on successes alone.
+func (s *Server) handleWorkerPanic(job *shadowJob, r any) {
 	s.log.Error("shadow worker panic recovered", "panic", fmt.Sprint(r))
 	s.metrics.Inc(telemetry.CounterWorkerPanic, 1)
+	// Never re-enter emitResult (it may be what panicked) and never let a
+	// second failure inside this handler kill the worker.
+	defer func() { _ = recover() }()
+	if job == nil || job.prim == nil || job.recorded {
+		return
+	}
+	s.markDispatched(job)
+	job.recorded = true
+	if err := s.jsonl.Write(&telemetry.DiffResult{
+		RequestID:        job.requestID,
+		TraceID:          job.traceID,
+		Method:           job.method,
+		Path:             job.path,
+		PrimaryStatus:    job.prim.Status,
+		ShadowStatus:     0,
+		QueueWaitMS:      time.Since(job.enqueuedAt).Milliseconds(),
+		PrimaryLatencyMS: job.primaryLat.Milliseconds(),
+		WriteAttempt:     job.writeAttempt,
+		Mismatches: []any{diff.Mismatch{
+			Path:       "$.shadow",
+			Kind:       diff.KindShadowError,
+			PrimaryVal: nil,
+			ShadowVal:  "worker_panic",
+		}},
+	}); err != nil {
+		s.log.Error("jsonl write failed", "err", err)
+	}
 }
 
 // Breaker exposes the shadow circuit breaker (tests/metrics).
@@ -360,6 +390,7 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 	// scorecard/gate see the violation; never dispatch unmarked writes.
 	if job.dryRunViolation {
 		s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
+		job.recorded = true
 		if err := s.jsonl.Write(&telemetry.DiffResult{
 			RequestID:        job.requestID,
 			TraceID:          job.traceID,
@@ -377,11 +408,6 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		}
 		return
 	}
-	// Count write attempts when the job actually reaches dispatch (matches
-	// scorecard write_attempt records; dropped jobs never get here).
-	if job.writeAttempt {
-		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
-	}
 	if shadowErr != nil || shadowStatus == 0 {
 		// Transport failure (timeout/refused): record the missing evidence as
 		// a dirty observation. Skipping the record would let a route whose
@@ -392,6 +418,8 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		if errors.Is(shadowErr, context.DeadlineExceeded) || (errors.As(shadowErr, &ne) && ne.Timeout()) {
 			errKind = "timeout"
 		}
+		s.markDispatched(job)
+		job.recorded = true
 		result := &telemetry.DiffResult{
 			RequestID:        job.requestID,
 			TraceID:          job.traceID,
@@ -417,6 +445,16 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		}
 		return
 	}
+	// Bodies cut off at max_body_bytes are torn JSON: diffing them yields a
+	// permanent false-dirty. Emit nothing instead — the route then fails the
+	// gate on missing samples (fail closed) rather than on fake mismatches.
+	if prim.Truncated || job.shadowTruncated {
+		s.metrics.Inc(telemetry.CounterDiffSkippedTruncated, 1)
+		s.log.Debug("skip diff: response body truncated at max_body_bytes",
+			"path", job.path, "primary_truncated", prim.Truncated, "shadow_truncated", job.shadowTruncated)
+		return
+	}
+	s.markDispatched(job)
 
 	// Both sides are decoded (primary via Content-Encoding; shadow in pool).
 	primBody := decodeCapturedBody(prim)
@@ -468,8 +506,19 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		DryRunViolation:  job.dryRunViolation,
 		Mismatches:       mismatchesToAny(mismatches),
 	}
+	job.recorded = true
 	if err := s.jsonl.Write(result); err != nil {
 		s.log.Error("jsonl write failed", "err", err)
+	}
+}
+
+// markDispatched increments the side-effect dispatch counter exactly once per
+// job, and only when a JSONL record for that job is about to be written, so
+// the counter and scorecard write_attempt counts cannot diverge.
+func (s *Server) markDispatched(job *shadowJob) {
+	if job.writeAttempt && !job.countedDispatched {
+		job.countedDispatched = true
+		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
 	}
 }
 
@@ -514,21 +563,20 @@ const maxMismatchesPerRecord = 256
 
 func mismatchesToAny(in []diff.Mismatch) []any {
 	// Backstop for callers with unlimited diff.Options: one record must stay
-	// within the reader cap. Compare's own marker (exact count) passes through.
-	if n := len(in); n > maxMismatchesPerRecord {
-		alreadyCapped := n == maxMismatchesPerRecord+1 && in[n-1].Kind == diff.KindTruncated
-		if !alreadyCapped {
-			omitted := n - maxMismatchesPerRecord
-			capped := make([]diff.Mismatch, 0, maxMismatchesPerRecord+1)
-			capped = append(capped, in[:maxMismatchesPerRecord]...)
-			capped = append(capped, diff.Mismatch{
-				Path:       "$",
-				Kind:       diff.KindTruncated,
-				PrimaryVal: fmt.Sprintf("…[+%d more mismatches]", omitted),
-				ShadowVal:  nil,
-			})
-			in = capped
-		}
+	// within the reader cap. When Compare capped the walk, its exact-count
+	// marker sits at index maxMismatchesPerRecord (a status diff may follow
+	// it) — never re-truncate an already-capped record.
+	if n := len(in); n > maxMismatchesPerRecord && in[maxMismatchesPerRecord].Kind != diff.KindTruncated {
+		omitted := n - maxMismatchesPerRecord
+		capped := make([]diff.Mismatch, 0, maxMismatchesPerRecord+1)
+		capped = append(capped, in[:maxMismatchesPerRecord]...)
+		capped = append(capped, diff.Mismatch{
+			Path:       "$",
+			Kind:       diff.KindTruncated,
+			PrimaryVal: fmt.Sprintf("…[+%d more mismatches]", omitted),
+			ShadowVal:  nil,
+		})
+		in = capped
 	}
 	out := make([]any, len(in))
 	for i, m := range in {
@@ -540,11 +588,23 @@ func mismatchesToAny(in []diff.Mismatch) []any {
 }
 
 func truncateEmitted(v any) any {
-	s, ok := v.(string)
-	if !ok || len(s) <= maxEmittedValueBytes {
-		return v
+	switch s := v.(type) {
+	case string:
+		if len(s) <= maxEmittedValueBytes {
+			return v
+		}
+		return s[:maxEmittedValueBytes] + "…[truncated]"
+	case nil, bool, float64, int, int64:
+		return v // scalars are bounded already
+	default:
+		// Objects/arrays (e.g. a missing_shadow subtree) marshal to JSON for
+		// truncation so the 64KB bound holds for every value kind.
+		b, err := json.Marshal(v)
+		if err != nil || len(b) <= maxEmittedValueBytes {
+			return v
+		}
+		return string(b[:maxEmittedValueBytes]) + "…[truncated]"
 	}
-	return s[:maxEmittedValueBytes] + "…[truncated]"
 }
 
 func singleJoiningSlash(a, b string) string {

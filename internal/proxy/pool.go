@@ -24,6 +24,10 @@ type shadowJob struct {
 	writeAttempt    bool
 	dryRunHeader    string // marker required on write attempts; "" when N/A
 	dryRunViolation bool   // set by the worker when the marker is missing
+	// Observability bookkeeping (single goroutine per job: plain bools are safe).
+	shadowTruncated   bool // shadow response exceeded max_body_bytes
+	countedDispatched bool // CounterSideEffectDispatched already incremented
+	recorded          bool // a JSONL record was (at least started for) this job
 }
 
 // Pool is a fixed-size worker pool that dispatches shadow requests without
@@ -41,7 +45,7 @@ type Pool struct {
 	onSuccess func()
 	onFailure func()
 	onResult  func(job *shadowJob, status int, body []byte, err error, shadowLatency time.Duration)
-	onPanic   func(r any)
+	onPanic   func(job *shadowJob, r any)
 	maxBody   int64
 
 	dropped atomic.Uint64
@@ -148,6 +152,10 @@ func (p *Pool) worker() {
 
 func (p *Pool) dispatch(job *shadowJob) {
 	defer releaseCapture(job.prim)
+	// notified records whether the breaker already saw this job's outcome, so
+	// a panic inside onResult cannot double-feed onFailure (which would open
+	// the circuit after 3 failures instead of the mandated 5).
+	notified := false
 	// Recover runs before releaseCapture (LIFO): an unrecovered panic here
 	// would kill the process and with it the primary path (AGENTS.md rule 2).
 	// Treat it as a shadow-path failure so the breaker can fail closed.
@@ -155,9 +163,11 @@ func (p *Pool) dispatch(job *shadowJob) {
 		if r := recover(); r != nil {
 			p.panics.Add(1)
 			if p.onPanic != nil {
-				p.onPanic(r)
+				p.onPanic(job, r)
 			}
-			p.onFailure()
+			if !notified {
+				p.onFailure()
+			}
 		}
 	}()
 
@@ -192,21 +202,30 @@ func (p *Pool) dispatch(job *shadowJob) {
 	if err != nil {
 		p.failed.Add(1)
 		p.onFailure()
+		notified = true
 		p.onResult(job, 0, nil, err, time.Since(shadowStart))
 		return
 	}
 	defer resp.Body.Close()
-	// Bounded capture of the shadow body for structural diff.
-	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody))
+	// Bounded capture of the shadow body for structural diff. Read one byte
+	// past the cap so truncation is detectable exactly (hitting the cap is
+	// not proof of truncation).
+	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody+1))
+	if int64(len(shadowBody)) > p.maxBody {
+		shadowBody = shadowBody[:p.maxBody]
+		job.shadowTruncated = true
+	}
 	// Accept-Encoding: identity is advisory — decode if the upstream gzip'd anyway.
 	shadowBody = decodeByContentEncoding(shadowBody, resp.Header.Get("Content-Encoding"))
 	shadowLatency := time.Since(shadowStart)
 	if resp.StatusCode >= 500 {
 		p.failed.Add(1)
 		p.onFailure()
+		notified = true
 		p.onResult(job, resp.StatusCode, shadowBody, nil, shadowLatency)
 		return
 	}
 	p.onSuccess()
+	notified = true
 	p.onResult(job, resp.StatusCode, shadowBody, nil, shadowLatency)
 }

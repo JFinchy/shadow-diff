@@ -2,10 +2,12 @@
 package telemetry
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +39,7 @@ const (
 	CounterSideEffectDispatched = "shadow.side_effect.dispatched"
 	CounterDryRunMissing        = "shadow.side_effect.dry_run_missing"
 	CounterWorkerPanic          = "shadow.worker_panic"
+	CounterDiffSkippedTruncated = "shadow.diff.skipped_truncated"
 )
 
 // MaxJSONLLineBytes bounds one JSONL record when parsing. The proxy can
@@ -132,4 +135,16 @@ func (j *JSONLWriter) Close() error {
 		return j.owns.Close()
 	}
 	return nil
+}
+
+// HasMoreNonEmpty reports whether the scanner has another non-blank line.
+// It lets callers distinguish a torn final line (crash/disk-full mid-write —
+// skip with a warning) from interior corruption (fail closed).
+func HasMoreNonEmpty(sc *bufio.Scanner) bool {
+	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) != "" {
+			return true
+		}
+	}
+	return false
 }
