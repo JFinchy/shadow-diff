@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,6 +33,7 @@ type Server struct {
 	log          *slog.Logger
 	dryRunHeader string
 	allowMut     bool
+	traceHeader  string
 	diffOpts     diff.Options
 	jsonl        *telemetry.JSONLWriter
 	metrics      *telemetry.Metrics
@@ -77,6 +80,11 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 	pool.onSuccess = breaker.RecordSuccess
 	pool.onFailure = breaker.RecordFailure
 
+	traceHeader := cfg.Output.TraceHeader
+	if traceHeader == "" {
+		traceHeader = config.DefaultTraceHeader
+	}
+
 	s := &Server{
 		cfg:          cfg,
 		primary:      proxy,
@@ -87,6 +95,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 		log:          log,
 		dryRunHeader: cfg.Safety.DryRunHeader,
 		allowMut:     cfg.Safety.AllowMutations,
+		traceHeader:  traceHeader,
 		jsonl:        jsonl,
 		metrics:      telemetry.NewMetrics(),
 		diffOpts: diff.Options{
@@ -163,8 +172,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve dual-hop trace ID: reuse client W3C trace-id or configured header,
+	// else mint one. Sanitize before it hits either hop or JSONL.
+	traceID := resolveTraceID(r, s.traceHeader)
+	// Inject on the primary request (ReverseProxy forwards inbound headers).
+	r.Header.Set(s.traceHeader, traceID)
+
 	tee := newCappedTeeWriter(w, int(maxBody))
+	primaryStart := time.Now()
 	s.primary.ServeHTTP(tee, r)
+	primaryLatency := time.Since(primaryStart)
 	prim := tee.snapshot()
 	if prim == nil {
 		return
@@ -176,6 +193,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("skip shadow: build request failed", "err", err)
 		return
 	}
+	shadowReq.Header.Set(s.traceHeader, traceID)
 	if s.allowMut && s.dryRunHeader != "" {
 		shadowReq.Header.Set(s.dryRunHeader, "true")
 	}
@@ -191,12 +209,63 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		prim:       prim,
 		enqueuedAt: time.Now(),
 		requestID:  rid,
+		traceID:    traceID,
+		primaryLat: primaryLatency,
 		method:     r.Method,
 		path:       r.URL.Path,
 	}) {
 		// Pool full or closed: this goroutine still owns the capture.
 		releaseCapture(prim)
 	}
+}
+
+// resolveTraceID prefers an inbound W3C traceparent trace-id (hex 32), then the
+// configured correlation header, else a new hex ID. Always sanitized.
+func resolveTraceID(r *http.Request, traceHeader string) string {
+	if tp := r.Header.Get("traceparent"); len(tp) >= 55 {
+		// version-traceid-spanid-flags; trace-id is 32 hex after first 3+1+32
+		// W3C: 00-<32hex>-<16hex>-<2hex>
+		if len(tp) >= 56 && tp[2] == '-' && tp[35] == '-' {
+			tid := tp[3:35]
+			if s := sanitizeTraceID(tid); s != "" {
+				return s
+			}
+		}
+	}
+	if v := r.Header.Get(traceHeader); v != "" {
+		if s := sanitizeTraceID(v); s != "" {
+			return s
+		}
+	}
+	// Mint a 16-byte hex ID (32 chars).
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// sanitizeTraceID allows only [A-Za-z0-9._:-] and caps length at 128.
+// Empty when nothing usable remains.
+func sanitizeTraceID(s string) string {
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == ':':
+			b.WriteByte(c)
+		default:
+			// drop disallowed (inject risk / header unsafe)
+		}
+	}
+	if b.Len() == 0 || b.Len() > 128 {
+		return ""
+	}
+	return b.String()
 }
 
 func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request, error) {
@@ -235,7 +304,7 @@ func (s *Server) Breaker() *safety.Breaker { return s.breaker }
 func (s *Server) Metrics() *telemetry.Metrics { return s.metrics }
 
 // emitResult compares primary/shadow and writes JSONL + counters (async worker).
-func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte, shadowErr error) {
+func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte, shadowErr error, shadowLatency time.Duration) {
 	prim := job.prim
 	if prim == nil {
 		return
@@ -253,29 +322,34 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		// Non-JSON (or still-unparseable): only emit when bytes actually differ.
 		// Identical plain-text / gzip-of-same-content must not create noise.
 		if bytes.Equal(primBody, shadowDecoded) || bytes.Equal(prim.Body, shadowBody) {
-			return
+			mismatches = nil
+		} else {
+			mismatches = []diff.Mismatch{{
+				Path:       job.path,
+				Kind:       diff.KindTypeDiff,
+				PrimaryVal: "unparseable",
+				ShadowVal:  "unparseable",
+			}}
 		}
-		mismatches = []diff.Mismatch{{
-			Path:       job.path,
-			Kind:       diff.KindTypeDiff,
-			PrimaryVal: "unparseable",
-			ShadowVal:  "unparseable",
-		}}
 	}
-	if len(mismatches) == 0 {
-		return
+	// Always record the observation (clean or dirty) so the scorecard can count
+	// samples per route; denoise ignores records with zero mismatches.
+	if len(mismatches) > 0 {
+		s.metrics.Inc(telemetry.CounterMismatch, 1)
 	}
-
-	s.metrics.Inc(telemetry.CounterMismatch, 1)
-	latency := time.Since(job.enqueuedAt).Milliseconds()
+	queueWait := time.Since(job.enqueuedAt).Milliseconds()
 	result := &telemetry.DiffResult{
-		RequestID:      job.requestID,
-		Method:         job.method,
-		Path:           job.path,
-		PrimaryStatus:  prim.Status,
-		ShadowStatus:   shadowStatus,
-		LatencyDeltaMS: latency,
-		Mismatches:     mismatchesToAny(mismatches),
+		RequestID:        job.requestID,
+		TraceID:          job.traceID,
+		Method:           job.method,
+		Path:             job.path,
+		PrimaryStatus:    prim.Status,
+		ShadowStatus:     shadowStatus,
+		LatencyDeltaMS:   shadowLatency.Milliseconds() - job.primaryLat.Milliseconds(),
+		PrimaryLatencyMS: job.primaryLat.Milliseconds(),
+		ShadowLatencyMS:  shadowLatency.Milliseconds(),
+		QueueWaitMS:      queueWait,
+		Mismatches:       mismatchesToAny(mismatches),
 	}
 	if err := s.jsonl.Write(result); err != nil {
 		s.log.Error("jsonl write failed", "err", err)

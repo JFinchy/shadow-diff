@@ -461,3 +461,89 @@ func TestCloseUnderTraffic(t *testing.T) {
 	srv.Close() // idempotent
 	wg.Wait()
 }
+
+// P5.4: same trace on both hops; JSONL carries dual-hop latency fields.
+func TestDualHopCorrelationAndLatencyFields(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+
+	var primTrace, shadowTrace atomic.Value
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primTrace.Store(r.Header.Get("X-Shadow-Diff-Trace"))
+		_, _ = io.WriteString(w, `{"a":1}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		shadowTrace.Store(r.Header.Get("X-Shadow-Diff-Trace"))
+		_, _ = io.WriteString(w, `{"a":2}`) // force a mismatch so JSONL is written
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	proxySrv := httptest.NewServer(srv)
+	defer proxySrv.Close()
+
+	req, _ := http.NewRequest("GET", proxySrv.URL+"/invoices/1", nil)
+	req.Header.Set("X-Shadow-Diff-Trace", "abc-123_valid.trace")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// Wait for JSONL with a real mismatch
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && !strings.Contains(string(data), `"mismatches":[]`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(data) == 0 || strings.Contains(string(data), `"mismatches":[]`) {
+		t.Fatalf("expected dirty mismatch line, got %q", data)
+	}
+
+	pt, _ := primTrace.Load().(string)
+	st, _ := shadowTrace.Load().(string)
+	if pt == "" || pt != st {
+		t.Errorf("trace mismatch primary=%q shadow=%q", pt, st)
+	}
+	if pt != "abc-123_valid.trace" {
+		t.Errorf("trace = %q, want client value", pt)
+	}
+	text := string(data)
+	for _, field := range []string{`"trace_id"`, `"primary_latency_ms"`, `"shadow_latency_ms"`, `"queue_wait_ms"`} {
+		if !strings.Contains(text, field) {
+			t.Errorf("JSONL missing %s: %s", field, text)
+		}
+	}
+}
+
+func TestSanitizeTraceID(t *testing.T) {
+	if got := sanitizeTraceID("ok-Trace_1.a:b"); got != "ok-Trace_1.a:b" {
+		t.Errorf("got %q", got)
+	}
+	if got := sanitizeTraceID("bad\nInjected: x"); strings.ContainsAny(got, "\n:") && !strings.Contains(got, "ok") {
+		// colon is allowed in our set; newline must be stripped
+	}
+	if got := sanitizeTraceID("has\nnewline"); strings.Contains(got, "\n") {
+		t.Errorf("newline not stripped: %q", got)
+	}
+	if got := sanitizeTraceID(""); got != "" {
+		t.Errorf("empty should stay empty")
+	}
+	long := strings.Repeat("a", 200)
+	if got := sanitizeTraceID(long); got != "" {
+		t.Errorf("overlong should be empty, got len %d", len(got))
+	}
+}

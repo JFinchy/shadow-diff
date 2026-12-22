@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,8 +147,10 @@ func TestIdenticalPlainTextNoMismatch(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(data) > 0 {
+	if len(data) > 0 && !strings.Contains(string(data), `"mismatches":[]`) {
 		t.Errorf("identical bodies emitted mismatch: %s", data)
+	} else if len(data) > 0 {
+		t.Log("clean observation recorded with empty mismatches")
 	}
 }
 
@@ -204,7 +207,7 @@ func TestGzipSameJSONNoMismatch(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(data) > 0 {
+	if len(data) > 0 && !strings.Contains(string(data), `"mismatches":[]`) {
 		t.Errorf("gzip path emitted mismatch: %s", data)
 	}
 }

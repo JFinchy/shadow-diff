@@ -13,14 +13,18 @@ import (
 
 // DiffResult is one request-level comparison outcome written as a JSONL line.
 type DiffResult struct {
-	RequestID      string    `json:"request_id"`
-	Method         string    `json:"method"`
-	Path           string    `json:"path"`
-	PrimaryStatus  int       `json:"primary_status"`
-	ShadowStatus   int       `json:"shadow_status"`
-	LatencyDeltaMS int64     `json:"latency_delta_ms"`
-	Mismatches     []any     `json:"mismatches"`
-	EmittedAt      time.Time `json:"emitted_at"`
+	RequestID        string    `json:"request_id"`
+	TraceID          string    `json:"trace_id,omitempty"`
+	Method           string    `json:"method"`
+	Path             string    `json:"path"`
+	PrimaryStatus    int       `json:"primary_status"`
+	ShadowStatus     int       `json:"shadow_status"`
+	LatencyDeltaMS   int64     `json:"latency_delta_ms"`
+	PrimaryLatencyMS int64     `json:"primary_latency_ms"`
+	ShadowLatencyMS  int64     `json:"shadow_latency_ms"`
+	QueueWaitMS      int64     `json:"queue_wait_ms"`
+	Mismatches       []any     `json:"mismatches"`
+	EmittedAt        time.Time `json:"emitted_at"`
 }
 
 // Counter names required by the PRD / backlog.

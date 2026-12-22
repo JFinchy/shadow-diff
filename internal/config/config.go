@@ -19,6 +19,7 @@ const (
 	DefaultMaxConcurrentShadow = 64
 	DefaultFloatTolerance      = 0.001
 	DefaultJSONLPath           = "./mismatches.jsonl"
+	DefaultTraceHeader         = "X-Shadow-Diff-Trace"
 
 	// Hard caps (ADR-003 bounded memory / no unbounded goroutines).
 	MaxBodyBytesCap        = 10 * 1024 * 1024 // 10MB
@@ -56,7 +57,10 @@ type Diff struct {
 
 // Output controls where mismatch telemetry is written.
 type Output struct {
-	JSONLPath string `yaml:"jsonl_path"`
+	JSONLPath     string `yaml:"jsonl_path"`
+	ScorecardPath string `yaml:"scorecard_path,omitempty"`
+	// TraceHeader is the dual-hop correlation header (sanitized; length-capped).
+	TraceHeader string `yaml:"trace_header,omitempty"`
 }
 
 // Load reads path, applies defaults, and validates the result.
@@ -93,7 +97,8 @@ func defaults() *Config {
 			FloatTolerance: DefaultFloatTolerance,
 		},
 		Output: Output{
-			JSONLPath: DefaultJSONLPath,
+			JSONLPath:   DefaultJSONLPath,
+			TraceHeader: DefaultTraceHeader,
 		},
 	}
 }
@@ -139,7 +144,31 @@ func (c *Config) Validate() error {
 	if c.Output.JSONLPath == "" {
 		return fmt.Errorf("output.jsonl_path: required")
 	}
+	if c.Output.TraceHeader == "" {
+		c.Output.TraceHeader = DefaultTraceHeader
+	}
+	if len(c.Output.TraceHeader) > 128 || !validHeaderName(c.Output.TraceHeader) {
+		return fmt.Errorf("output.trace_header: must be a valid HTTP header name (got %q)", c.Output.TraceHeader)
+	}
 	return nil
+}
+
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			continue
+		}
+		switch r {
+		case '-', '_', '.', '!', '#', '$', '%', '&', '\'', '*', '+', '^', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ShadowTimeout returns the shadow dispatch timeout as a Duration.

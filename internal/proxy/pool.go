@@ -17,6 +17,8 @@ type shadowJob struct {
 	prim       *capture
 	enqueuedAt time.Time
 	requestID  string
+	traceID    string
+	primaryLat time.Duration
 	method     string
 	path       string
 }
@@ -35,7 +37,7 @@ type Pool struct {
 
 	onSuccess func()
 	onFailure func()
-	onResult  func(job *shadowJob, status int, body []byte, err error)
+	onResult  func(job *shadowJob, status int, body []byte, err error, shadowLatency time.Duration)
 	maxBody   int64
 
 	dropped atomic.Uint64
@@ -67,7 +69,7 @@ func NewPool(size int, timeout time.Duration, client *http.Client) *Pool {
 		maxBody:   512 * 1024,
 		onSuccess: func() {},
 		onFailure: func() {},
-		onResult:  func(*shadowJob, int, []byte, error) {},
+		onResult:  func(*shadowJob, int, []byte, error, time.Duration) {},
 	}
 	for i := 0; i < size; i++ {
 		p.wg.Add(1)
@@ -158,11 +160,12 @@ func (p *Pool) dispatch(job *shadowJob) {
 	}
 	req.Close = false
 
+	shadowStart := time.Now()
 	resp, err := p.client.Do(req)
 	if err != nil {
 		p.failed.Add(1)
 		p.onFailure()
-		p.onResult(job, 0, nil, err)
+		p.onResult(job, 0, nil, err, time.Since(shadowStart))
 		return
 	}
 	defer resp.Body.Close()
@@ -170,12 +173,13 @@ func (p *Pool) dispatch(job *shadowJob) {
 	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody))
 	// Accept-Encoding: identity is advisory — decode if the upstream gzip'd anyway.
 	shadowBody = decodeByContentEncoding(shadowBody, resp.Header.Get("Content-Encoding"))
+	shadowLatency := time.Since(shadowStart)
 	if resp.StatusCode >= 500 {
 		p.failed.Add(1)
 		p.onFailure()
-		p.onResult(job, resp.StatusCode, shadowBody, nil)
+		p.onResult(job, resp.StatusCode, shadowBody, nil, shadowLatency)
 		return
 	}
 	p.onSuccess()
-	p.onResult(job, resp.StatusCode, shadowBody, nil)
+	p.onResult(job, resp.StatusCode, shadowBody, nil, shadowLatency)
 }
