@@ -3,15 +3,19 @@ package proxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,6 +43,8 @@ type Server struct {
 	jsonl        *telemetry.JSONLWriter
 	metrics      *telemetry.Metrics
 	requestID    atomic.Uint64
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 // New builds a Server from validated config.
@@ -104,10 +110,12 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 			SortBy:         cfg.Diff.SortBy,
 			FloatTolerance: cfg.Diff.FloatTolerance,
 			PIIPaths:       cfg.Diff.PIIPaths,
+			MaxMismatches:  maxMismatchesPerRecord,
 			HashPII:        diff.HasherFromPaths(cfg.Diff.PIIPaths),
 		},
 	}
 	pool.onResult = s.emitResult
+	pool.onPanic = s.handleWorkerPanic
 	return s, nil
 }
 
@@ -308,16 +316,31 @@ func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request
 
 // Close waits for in-flight shadow dispatches, then closes the JSONL writer.
 // If output.scorecard_path is set, a scorecard JSON is written from the log.
-func (s *Server) Close() {
-	s.pool.Wait()
-	if s.jsonl != nil {
-		_ = s.jsonl.Close()
-	}
-	if s.cfg.Output.ScorecardPath != "" && s.cfg.Output.JSONLPath != "" {
-		if sc, err := scorecard.BuildFile(s.cfg.Output.JSONLPath); err == nil {
-			_ = sc.WriteJSON(s.cfg.Output.ScorecardPath)
+// Idempotent; returns the scorecard build/write error so shutdown can surface
+// a non-zero exit instead of silently losing the artifact.
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		s.pool.Wait()
+		if s.jsonl != nil {
+			_ = s.jsonl.Close()
 		}
-	}
+		if s.cfg.Output.ScorecardPath != "" && s.cfg.Output.JSONLPath != "" {
+			sc, err := scorecard.BuildFile(s.cfg.Output.JSONLPath)
+			if err != nil {
+				s.closeErr = fmt.Errorf("scorecard build: %w", err)
+			} else if err := sc.WriteJSON(s.cfg.Output.ScorecardPath); err != nil {
+				s.closeErr = fmt.Errorf("scorecard write: %w", err)
+			}
+		}
+	})
+	return s.closeErr
+}
+
+// handleWorkerPanic keeps the shadow worker alive after a panic in the async
+// diff path — the primary response must never die with it (AGENTS.md rule 2).
+func (s *Server) handleWorkerPanic(r any) {
+	s.log.Error("shadow worker panic recovered", "panic", fmt.Sprint(r))
+	s.metrics.Inc(telemetry.CounterWorkerPanic, 1)
 }
 
 // Breaker exposes the shadow circuit breaker (tests/metrics).
@@ -360,7 +383,39 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
 	}
 	if shadowErr != nil || shadowStatus == 0 {
-		return // transport failure already fed the breaker; no body to diff
+		// Transport failure (timeout/refused): record the missing evidence as
+		// a dirty observation. Skipping the record would let a route whose
+		// shadow times out half the time reach GATE READY on the successes
+		// alone. Never embed the raw error — it may carry URLs/query PII.
+		errKind := "transport_error"
+		var ne net.Error
+		if errors.Is(shadowErr, context.DeadlineExceeded) || (errors.As(shadowErr, &ne) && ne.Timeout()) {
+			errKind = "timeout"
+		}
+		result := &telemetry.DiffResult{
+			RequestID:        job.requestID,
+			TraceID:          job.traceID,
+			Method:           job.method,
+			Path:             job.path,
+			PrimaryStatus:    prim.Status,
+			ShadowStatus:     0,
+			LatencyDeltaMS:   shadowLatency.Milliseconds() - job.primaryLat.Milliseconds(),
+			PrimaryLatencyMS: job.primaryLat.Milliseconds(),
+			ShadowLatencyMS:  shadowLatency.Milliseconds(),
+			QueueWaitMS:      time.Since(job.enqueuedAt).Milliseconds(),
+			WriteAttempt:     job.writeAttempt,
+			Mismatches: []any{diff.Mismatch{
+				Path:       "$.shadow",
+				Kind:       diff.KindShadowError,
+				PrimaryVal: nil,
+				ShadowVal:  errKind,
+			}},
+		}
+		s.metrics.Inc(telemetry.CounterMismatch, 1)
+		if err := s.jsonl.Write(result); err != nil {
+			s.log.Error("jsonl write failed", "err", err)
+		}
+		return
 	}
 
 	// Both sides are decoded (primary via Content-Encoding; shadow in pool).
@@ -451,7 +506,30 @@ const maxDecodeBytes = 16 << 20 // 16MB decode ceiling (defense in depth)
 // proportionate to the response instead of duplicating multi-MB blobs.
 const maxEmittedValueBytes = 64 << 10 // 64KB
 
+// maxMismatchesPerRecord bounds mismatches stored per JSONL record (and the
+// worker memory spent building them). 256 × (2×64KB values + path) stays
+// comfortably under telemetry.MaxJSONLLineBytes so the analysis CLIs can
+// always read the proxy's own output back.
+const maxMismatchesPerRecord = 256
+
 func mismatchesToAny(in []diff.Mismatch) []any {
+	// Backstop for callers with unlimited diff.Options: one record must stay
+	// within the reader cap. Compare's own marker (exact count) passes through.
+	if n := len(in); n > maxMismatchesPerRecord {
+		alreadyCapped := n == maxMismatchesPerRecord+1 && in[n-1].Kind == diff.KindTruncated
+		if !alreadyCapped {
+			omitted := n - maxMismatchesPerRecord
+			capped := make([]diff.Mismatch, 0, maxMismatchesPerRecord+1)
+			capped = append(capped, in[:maxMismatchesPerRecord]...)
+			capped = append(capped, diff.Mismatch{
+				Path:       "$",
+				Kind:       diff.KindTruncated,
+				PrimaryVal: fmt.Sprintf("…[+%d more mismatches]", omitted),
+				ShadowVal:  nil,
+			})
+			in = capped
+		}
+	}
 	out := make([]any, len(in))
 	for i, m := range in {
 		m.PrimaryVal = truncateEmitted(m.PrimaryVal)

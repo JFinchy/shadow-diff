@@ -36,6 +36,7 @@ const (
 	CounterShadowSkipped        = "shadow.skipped"
 	CounterSideEffectDispatched = "shadow.side_effect.dispatched"
 	CounterDryRunMissing        = "shadow.side_effect.dry_run_missing"
+	CounterWorkerPanic          = "shadow.worker_panic"
 )
 
 // MaxJSONLLineBytes bounds one JSONL record when parsing. The proxy can

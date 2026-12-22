@@ -146,3 +146,48 @@ func TestGateSinceDoesNotDropStaleRouteBesideFreshOne(t *testing.T) {
 		t.Fatalf("failing = %v, want [GET /stale]", res.Failing)
 	}
 }
+
+// Foreign/legacy JSONL without emitted_at cannot prove freshness: with -since
+// set, a zero LastSampleAt must fail closed, not pass as fresh.
+func TestGateSinceFailsUnknownLastSampleAt(t *testing.T) {
+	s := sc(scorecard.RouteStats{
+		Route: "GET /legacy", Samples: 100, Matched: 100,
+		LastSampleAt: time.Time{}, // zero
+	})
+	res := Evaluate(s, Options{
+		MinSamples: 50, MaxMismatchRate: 0, Since: time.Now().Add(-24 * time.Hour),
+	})
+	if res.Ready {
+		t.Fatal("unknown last_sample_at must fail when -since is set")
+	}
+	found := false
+	for _, r := range res.Reasons {
+		if strings.Contains(r, "last_sample_at unknown") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("reasons = %v, want last_sample_at unknown", res.Reasons)
+	}
+}
+
+// Bare-path wants must match only at segment boundaries.
+func TestRouteMatchesWantSegmentBoundaries(t *testing.T) {
+	cases := []struct {
+		route, wantPath string
+		expect          bool
+	}{
+		{"GET /invoices/:id", "/invoices", true},
+		{"GET /invoices/:id", "/invoices/:id", true},
+		{"GET /api/invoices", "/invoices", true}, // suffix at boundary
+		{"GET /invoices", "/inv", false},         // partial segment
+		{"GET /rebilling", "/billing", false},    // suffix inside segment
+		{"GET /invoices", "/invoices", true},
+		{"GET /billing", "/billing", true},
+	}
+	for _, c := range cases {
+		if got := routeMatchesWant(c.route, c.wantPath); got != c.expect {
+			t.Errorf("routeMatchesWant(%q, %q) = %v, want %v", c.route, c.wantPath, got, c.expect)
+		}
+	}
+}

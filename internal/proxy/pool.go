@@ -41,11 +41,13 @@ type Pool struct {
 	onSuccess func()
 	onFailure func()
 	onResult  func(job *shadowJob, status int, body []byte, err error, shadowLatency time.Duration)
+	onPanic   func(r any)
 	maxBody   int64
 
 	dropped atomic.Uint64
 	sent    atomic.Uint64
 	failed  atomic.Uint64
+	panics  atomic.Uint64
 }
 
 // NewPool starts size workers that issue shadow requests with the given timeout.
@@ -146,6 +148,18 @@ func (p *Pool) worker() {
 
 func (p *Pool) dispatch(job *shadowJob) {
 	defer releaseCapture(job.prim)
+	// Recover runs before releaseCapture (LIFO): an unrecovered panic here
+	// would kill the process and with it the primary path (AGENTS.md rule 2).
+	// Treat it as a shadow-path failure so the breaker can fail closed.
+	defer func() {
+		if r := recover(); r != nil {
+			p.panics.Add(1)
+			if p.onPanic != nil {
+				p.onPanic(r)
+			}
+			p.onFailure()
+		}
+	}()
 
 	// Fail-closed at the dispatch boundary: never send a shadow write unless
 	// the dry-run marker is actually present on the outgoing request. The

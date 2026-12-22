@@ -31,11 +31,26 @@ func routeMatchesWant(route, want string) bool {
 	if route == want {
 		return true
 	}
-	// Bare path: "/invoices" or "/invoices/:id" matches "GET /invoices/:id"
-	if strings.HasPrefix(want, "/") {
-		return strings.HasSuffix(route, want) || strings.Contains(route, " "+want)
+	// Bare path ("/invoices", "/invoices/:id") matches the path portion of
+	// "METHOD /template" keys, but only at segment boundaries: "/inv" must
+	// not match "/invoices" and "/billing" must not match "/rebilling".
+	if !strings.HasPrefix(want, "/") {
+		return false
 	}
-	return false
+	path := route
+	if i := strings.IndexByte(route, ' '); i >= 0 {
+		path = route[i+1:]
+	}
+	if path == want {
+		return true
+	}
+	// Suffix at a segment boundary (mounted paths): want starts with "/", so
+	// a suffix match already implies the boundary.
+	if strings.HasSuffix(path, want) {
+		return true
+	}
+	// Prefix at a segment boundary: "/invoices" matches "/invoices/:id".
+	return strings.HasPrefix(path, want) && (len(path) == len(want) || path[len(want)] == '/')
 }
 
 // Result is the gate decision.
@@ -90,8 +105,9 @@ func Evaluate(sc *scorecard.Scorecard, opts Options) Result {
 		for _, r := range scope {
 			switch {
 			case r.LastSampleAt.IsZero():
-				// Unknown timestamp: keep (fail closed on missing metadata).
-				filtered = append(filtered, r)
+				// Unknown age (foreign/legacy JSONL without emitted_at):
+				// cannot prove freshness — fail closed as stale.
+				stale = append(stale, r)
 			case r.LastSampleAt.Before(opts.Since):
 				stale = append(stale, r)
 			default:
@@ -103,7 +119,12 @@ func Evaluate(sc *scorecard.Scorecard, opts Options) Result {
 		// fresh samples for a required route.
 		for _, r := range stale {
 			res.Ready = false
-			msg := fmt.Sprintf("%s: no samples since %s (stale)", r.Route, opts.Since.Format(time.RFC3339))
+			var msg string
+			if r.LastSampleAt.IsZero() {
+				msg = fmt.Sprintf("%s: last_sample_at unknown (cannot prove freshness with -since)", r.Route)
+			} else {
+				msg = fmt.Sprintf("%s: no samples since %s (stale)", r.Route, opts.Since.Format(time.RFC3339))
+			}
 			res.Reasons = append(res.Reasons, msg)
 			res.Failing = append(res.Failing, r.Route)
 		}

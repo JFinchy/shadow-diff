@@ -247,3 +247,31 @@ func TestSortByWildcardKeyApplies(t *testing.T) {
 		t.Fatalf("wildcard sort_by key should normalize nested arrays, got %+v", got)
 	}
 }
+
+func TestCompareMaxMismatches(t *testing.T) {
+	// 10 differing leaves with a cap of 5 → 5 stored + exact-count marker.
+	p := `{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}`
+	s := `{"a":11,"b":12,"c":13,"d":14,"e":15,"f":16,"g":17,"h":18,"i":19,"j":20}`
+	out, err := Compare([]byte(p), []byte(s), Options{MaxMismatches: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 6 {
+		t.Fatalf("len = %d, want 6 (5 + marker)", len(out))
+	}
+	last := out[len(out)-1]
+	if last.Kind != KindTruncated {
+		t.Fatalf("last kind = %q, want %q", last.Kind, KindTruncated)
+	}
+	if s, ok := last.PrimaryVal.(string); !ok || !strings.Contains(s, "+5 more") {
+		t.Fatalf("marker PrimaryVal = %v, want +5 more", last.PrimaryVal)
+	}
+	// Unlimited by default: all 10 diffs present, no marker.
+	out, err = Compare([]byte(p), []byte(s), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 10 {
+		t.Fatalf("unlimited len = %d, want 10", len(out))
+	}
+}

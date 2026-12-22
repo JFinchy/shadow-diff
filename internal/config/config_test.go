@@ -226,3 +226,18 @@ safety:
 		t.Fatalf("want max_body_bytes cap error, got %v", err)
 	}
 }
+
+func TestShadowTimeoutUpperBound(t *testing.T) {
+	_, err := Parse([]byte(`
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+safety:
+  shadow_timeout_ms: 300000
+`))
+	if err == nil {
+		t.Fatal("shadow_timeout_ms above cap must fail (exit 2)")
+	}
+	if !strings.Contains(err.Error(), "shadow_timeout_ms") {
+		t.Errorf("error = %v, want shadow_timeout_ms", err)
+	}
+}

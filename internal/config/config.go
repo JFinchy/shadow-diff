@@ -25,6 +25,9 @@ const (
 	MaxBodyBytesCap        = 10 * 1024 * 1024 // 10MB
 	MaxConcurrentShadowCap = 4096
 	MaxSampleRate          = 1.0
+	// MaxShadowTimeoutMSCap bounds shadow_timeout_ms so graceful shutdown
+	// (pool.Wait) and breaker windows can never hang for minutes.
+	MaxShadowTimeoutMSCap = 60_000 // 60s
 )
 
 // Config is the root shadow-diff configuration.
@@ -122,6 +125,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Safety.ShadowTimeoutMS <= 0 {
 		return fmt.Errorf("safety.shadow_timeout_ms: must be > 0, got %d", c.Safety.ShadowTimeoutMS)
+	}
+	if c.Safety.ShadowTimeoutMS > MaxShadowTimeoutMSCap {
+		return fmt.Errorf("safety.shadow_timeout_ms: must be <= %d, got %d", MaxShadowTimeoutMSCap, c.Safety.ShadowTimeoutMS)
 	}
 	if c.Safety.MaxBodyBytes <= 0 {
 		return fmt.Errorf("safety.max_body_bytes: must be > 0, got %d", c.Safety.MaxBodyBytes)

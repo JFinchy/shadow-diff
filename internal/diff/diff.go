@@ -25,6 +25,12 @@ const (
 	KindMissingShadow = "missing_shadow"
 	KindExtraShadow   = "extra_shadow"
 	KindStatusDiff    = "status_diff"
+	// KindTruncated marks a record where MaxMismatches capped the output;
+	// PrimaryVal carries "…[+N more mismatches]".
+	KindTruncated = "truncated"
+	// KindShadowError records a shadow transport failure (timeout/refused)
+	// as a dirty observation; ShadowVal is "timeout" or "transport_error".
+	KindShadowError = "shadow_error"
 )
 
 // Options controls normalization before comparison.
@@ -33,9 +39,29 @@ type Options struct {
 	SortBy         map[string]string // JSONPath → object key used to order array elements
 	FloatTolerance float64
 	PIIPaths       []string
+	// MaxMismatches caps how many mismatches Compare stores (0 = unlimited).
+	// Beyond the cap the walk continues only to count omissions, keeping
+	// worker memory bounded on pathological bodies; one KindTruncated marker
+	// with the exact omitted count is appended.
+	MaxMismatches int
 	// HashPII, when non-nil, replaces values at PIIPaths before emit.
 	// Defaults to SHA-256 hex when nil and PIIPaths are set.
 	HashPII func(path string, val any) any
+}
+
+// collector bounds stored mismatches while counting omissions.
+type collector struct {
+	out     []Mismatch
+	limit   int // 0 = unlimited
+	omitted int
+}
+
+func (c *collector) add(m Mismatch) {
+	if c.limit > 0 && len(c.out) >= c.limit {
+		c.omitted++
+		return
+	}
+	c.out = append(c.out, m)
 }
 
 // Compare normalizes both bodies and returns structural mismatches.
@@ -59,12 +85,20 @@ func Compare(primaryBody, shadowBody []byte, opts Options) ([]Mismatch, error) {
 		hash = HasherFromPaths(opts.PIIPaths)
 	}
 
-	var out []Mismatch
-	diffValues("$", p, s, opts, hash, &out)
-	if len(out) == 0 {
+	c := &collector{limit: opts.MaxMismatches}
+	diffValues("$", p, s, opts, hash, c)
+	if len(c.out) == 0 {
 		return nil, nil
 	}
-	return out, nil
+	if c.omitted > 0 {
+		c.out = append(c.out, Mismatch{
+			Path:       "$",
+			Kind:       KindTruncated,
+			PrimaryVal: fmt.Sprintf("…[+%d more mismatches]", c.omitted),
+			ShadowVal:  nil,
+		})
+	}
+	return c.out, nil
 }
 
 // normalize deep-copies v applying ignore_paths removal and sort_by ordering.
@@ -118,7 +152,7 @@ func generalizeArrayIndices(p string) string {
 	return concreteIndexRe.ReplaceAllString(p, "[*]")
 }
 
-func diffValues(path string, p, s any, opts Options, hash func(string, any) any, out *[]Mismatch) {
+func diffValues(path string, p, s any, opts Options, hash func(string, any) any, c *collector) {
 	// After normalize, ignored paths are gone from both trees.
 	pMap, pIsMap := p.(map[string]any)
 	sMap, sIsMap := s.(map[string]any)
@@ -129,7 +163,7 @@ func diffValues(path string, p, s any, opts Options, hash func(string, any) any,
 			cp := joinKey(path, k)
 			sv, ok := sMap[k]
 			if !ok {
-				*out = append(*out, Mismatch{
+				c.add(Mismatch{
 					Path:       cp,
 					Kind:       KindMissingShadow,
 					PrimaryVal: maybeHash(cp, pv, hash),
@@ -137,14 +171,14 @@ func diffValues(path string, p, s any, opts Options, hash func(string, any) any,
 				})
 				continue
 			}
-			diffValues(cp, pv, sv, opts, hash, out)
+			diffValues(cp, pv, sv, opts, hash, c)
 		}
 		for k, sv := range sMap {
 			if seen[k] {
 				continue
 			}
 			cp := joinKey(path, k)
-			*out = append(*out, Mismatch{
+			c.add(Mismatch{
 				Path:       cp,
 				Kind:       KindExtraShadow,
 				PrimaryVal: nil,
@@ -165,21 +199,21 @@ func diffValues(path string, p, s any, opts Options, hash func(string, any) any,
 			cp := fmt.Sprintf("%s[%d]", path, i)
 			switch {
 			case i >= len(pArr):
-				*out = append(*out, Mismatch{
+				c.add(Mismatch{
 					Path:       cp,
 					Kind:       KindExtraShadow,
 					PrimaryVal: nil,
 					ShadowVal:  maybeHash(cp, sArr[i], hash),
 				})
 			case i >= len(sArr):
-				*out = append(*out, Mismatch{
+				c.add(Mismatch{
 					Path:       cp,
 					Kind:       KindMissingShadow,
 					PrimaryVal: maybeHash(cp, pArr[i], hash),
 					ShadowVal:  nil,
 				})
 			default:
-				diffValues(cp, pArr[i], sArr[i], opts, hash, out)
+				diffValues(cp, pArr[i], sArr[i], opts, hash, c)
 			}
 		}
 		return
@@ -187,7 +221,7 @@ func diffValues(path string, p, s any, opts Options, hash func(string, any) any,
 
 	// Leaf comparison (or type mismatch).
 	if !sameKind(p, s) {
-		*out = append(*out, Mismatch{
+		c.add(Mismatch{
 			Path:       path,
 			Kind:       KindTypeDiff,
 			PrimaryVal: maybeHash(path, p, hash),
@@ -196,7 +230,7 @@ func diffValues(path string, p, s any, opts Options, hash func(string, any) any,
 		return
 	}
 	if !valuesEqual(p, s, opts.FloatTolerance) {
-		*out = append(*out, Mismatch{
+		c.add(Mismatch{
 			Path:       path,
 			Kind:       KindValueDiff,
 			PrimaryVal: maybeHash(path, p, hash),

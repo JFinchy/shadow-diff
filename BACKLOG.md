@@ -35,11 +35,11 @@ a log-scraping exercise.
   *AC: Integration test drives 50 mixed-OK/mismatch requests and scorecard shows
   exact per-route counts + non-ready flags for under-sampled routes.*
 
-- [x] **P5.2 — Cutover Gate (`shadow-diff gate --config shadow.yaml`):**
+- [x] **P5.2 — Cutover Gate (`shadow-diff gate <mismatches.jsonl>`):**
   Exit-code gate over the scorecard for CI/CD and deploy pipelines.
   Flags: `--min-samples N` (default 50), `--max-mismatch-rate F` (default 0),
   `--routes /invoices,/billing` (optional allowlist), `--require-all-routes`
-  (fail if any configured route is unseen), `--timeout` on analysis window
+  (fail if any configured route is unseen), `--since` freshness window
   (e.g. `--since 24h`).
   Exit codes: `0` ready, `1` not ready / analysis error, `2` bad flags/config.
   Design notes:

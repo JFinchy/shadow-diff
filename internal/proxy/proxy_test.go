@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +17,9 @@ import (
 	"time"
 
 	"github.com/your-org/shadow-diff/internal/config"
+	"github.com/your-org/shadow-diff/internal/diff"
 	"github.com/your-org/shadow-diff/internal/safety"
+	"github.com/your-org/shadow-diff/internal/scorecard"
 	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
@@ -932,5 +936,145 @@ func TestEmitResultRecordsDryRunViolation(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"write_attempt":true`) {
 		t.Fatalf("missing write_attempt: %s", data)
+	}
+}
+
+// Shadow transport failures must still produce a JSONL record (dirty, kind
+// shadow_error) so gate/scorecard cannot count a route READY on successes alone.
+func TestEmitResultRecordsTransportFailure(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.emitResult(&shadowJob{
+		enqueuedAt: time.Now(),
+		requestID:  "1",
+		method:     http.MethodGet,
+		path:       "/invoices",
+		prim:       &capture{Status: http.StatusOK, Header: http.Header{}, Body: []byte(`{"ok":true}`)},
+	}, 0, nil, context.DeadlineExceeded, 500*time.Millisecond)
+	srv.Close()
+
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"shadow_error"`) || !strings.Contains(string(data), `"timeout"`) {
+		t.Fatalf("transport failure not recorded: %s", data)
+	}
+	if !strings.Contains(string(data), `"shadow_status":0`) {
+		t.Fatalf("shadow_status should be 0: %s", data)
+	}
+
+	// The record must count as a dirty sample for the gate.
+	sc, err := scorecard.BuildFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sc.Routes) != 1 || sc.Routes[0].Mismatched != 1 {
+		t.Fatalf("routes = %+v, want 1 dirty sample", sc.Routes)
+	}
+}
+
+// A panic in the async diff path must never kill the worker (or process):
+// the primary path stays up, the panic is counted, and the pool keeps going.
+func TestPoolWorkerSurvivesPanic(t *testing.T) {
+	var hits atomic.Int32
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer shadow.Close()
+
+	pool := NewPool(1, time.Second, &http.Client{})
+	defer pool.Close()
+	var panics atomic.Int32
+	pool.onPanic = func(any) { panics.Add(1) }
+	pool.onResult = func(*shadowJob, int, []byte, error, time.Duration) { panic("boom") }
+
+	enqueue := func() {
+		req, err := http.NewRequest(http.MethodGet, shadow.URL+"/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pool.Enqueue(&shadowJob{req: req, enqueuedAt: time.Now(), method: http.MethodGet, path: "/x"}) {
+			t.Fatal("enqueue failed")
+		}
+	}
+	enqueue() // panics inside onResult → recovered
+	// Wait for the worker to drain the 1-slot queue before the next enqueue.
+	deadline := time.Now().Add(3 * time.Second)
+	for hits.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hits.Load() < 1 {
+		t.Fatalf("first dispatch never happened (hits = 0)")
+	}
+	enqueue() // worker must still be alive to dispatch this one
+
+	deadline = time.Now().Add(3 * time.Second)
+	for hits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hits.Load() < 2 {
+		t.Fatalf("hits = %d, want 2 (worker died after panic)", hits.Load())
+	}
+	if panics.Load() < 2 {
+		t.Fatalf("panics = %d, want >= 2", panics.Load())
+	}
+}
+
+// One JSONL record must stay within the reader cap even with unlimited
+// mismatches and max-sized values (backstop beyond diff's own cap).
+func TestMismatchRecordBounded(t *testing.T) {
+	big := strings.Repeat("x", maxEmittedValueBytes)
+	in := make([]diff.Mismatch, 300)
+	for i := range in {
+		in[i] = diff.Mismatch{Path: fmt.Sprintf("$.a[%d]", i), Kind: diff.KindValueDiff, PrimaryVal: big, ShadowVal: big}
+	}
+	out := mismatchesToAny(in)
+	if len(out) != maxMismatchesPerRecord+1 {
+		t.Fatalf("len = %d, want %d", len(out), maxMismatchesPerRecord+1)
+	}
+	last, ok := out[len(out)-1].(diff.Mismatch)
+	if !ok || last.Kind != diff.KindTruncated {
+		t.Fatalf("last = %#v, want truncated marker", out[len(out)-1])
+	}
+	enc, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc) >= telemetry.MaxJSONLLineBytes {
+		t.Fatalf("record = %d bytes, must be < %d", len(enc), telemetry.MaxJSONLLineBytes)
+	}
+}
+
+// A failed scorecard flush must surface from Close (non-zero exit upstream),
+// not vanish silently.
+func TestCloseSurfacesScorecardError(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	cfg.Output.ScorecardPath = filepath.Join(blocker, "sc.json") // parent is a file → MkdirAll fails
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Close(); err == nil {
+		t.Fatal("Close must return the scorecard write error")
+	}
+	// Idempotent: second Close returns the same error, no panic.
+	if err := srv.Close(); err == nil {
+		t.Fatal("second Close must still return the error")
 	}
 }

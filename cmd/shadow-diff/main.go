@@ -202,9 +202,9 @@ func serve(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	// Close waits for in-flight shadow jobs and writes output.scorecard_path;
-	// it must run on every exit path (including SIGINT/SIGTERM).
-	defer srv.Close()
+	// Safety net: Close is idempotent and flushes output.scorecard_path;
+	// the SIGINT/SIGTERM path below calls it explicitly to surface errors.
+	defer func() { _ = srv.Close() }()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -232,15 +232,15 @@ func serve(cfg *config.Config) error {
 		return err
 	case sig := <-sigCh:
 		fmt.Fprintf(os.Stderr, "received %v; shutting down (scorecard will be flushed)\n", sig)
-		// Drain in-flight requests, then return so deferred srv.Close waits
-		// for shadow workers and persists the scorecard.
+		// Drain in-flight requests, then Close so shadow workers finish and
+		// the scorecard persists — a failed flush must exit non-zero.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "shutdown: %v\n", err)
 			_ = httpSrv.Close()
 		}
-		return nil
+		return srv.Close()
 	}
 }
 
