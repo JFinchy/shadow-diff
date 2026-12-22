@@ -24,6 +24,7 @@ const (
 	KindTypeDiff      = "type_diff"
 	KindMissingShadow = "missing_shadow"
 	KindExtraShadow   = "extra_shadow"
+	KindStatusDiff    = "status_diff"
 )
 
 // Options controls normalization before comparison.

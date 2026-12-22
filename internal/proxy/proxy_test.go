@@ -547,3 +547,161 @@ func TestSanitizeTraceID(t *testing.T) {
 		t.Errorf("overlong should be empty, got len %d", len(got))
 	}
 }
+
+func TestResolveTraceparentW3C(t *testing.T) {
+	// Standard 55-char traceparent
+	tp := "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	if len(tp) != 55 {
+		t.Fatalf("fixture len = %d, want 55", len(tp))
+	}
+	r := httptest.NewRequest("GET", "/x", nil)
+	r.Header.Set("traceparent", tp)
+	got := resolveTraceID(r, "X-Shadow-Diff-Trace")
+	want := "0af7651916cd43dd8448eb211c80319c"
+	if got != want {
+		t.Errorf("resolveTraceID = %q, want %q", got, want)
+	}
+}
+
+func TestStatusDiffEmptiedBodies(t *testing.T) {
+	// primary 200 empty vs shadow 404 empty must be a mismatch (gate safety).
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(404)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	resp, err := http.Get(ps.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && strings.Contains(string(data), "status_diff") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(data), "status_diff") {
+		t.Fatalf("expected status_diff mismatch, got %s", data)
+	}
+	if !strings.Contains(string(data), `"primary_val":200`) || !strings.Contains(string(data), `"shadow_val":404`) {
+		t.Fatalf("status values wrong: %s", data)
+	}
+}
+
+func TestGraphQLGetMutationCountedAsWrite(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":false}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Safety.AllowMutations = true
+	cfg.Safety.DryRunHeader = "X-Shadow-Dry-Run"
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	// GET GraphQL mutation via query param — allowed when allow_mutations on.
+	resp, err := http.Get(ps.URL + "/graphql?query=mutation%20%7B%20x%20%7D")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && !strings.Contains(string(data), `"mismatches":[]`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(data), `"write_attempt":true`) {
+		t.Fatalf("expected write_attempt on GraphQL GET mutation, got %s", data)
+	}
+	if srv.Metrics().Get("shadow.side_effect.dispatched") < 1 {
+		t.Errorf("dispatched counter = %d, want >= 1", srv.Metrics().Get("shadow.side_effect.dispatched"))
+	}
+}
+
+func TestScorecardPathWrittenOnClose(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	scPath := filepath.Join(dir, "scorecard.json")
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer shadow.Close()
+
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = jsonlPath
+	cfg.Output.ScorecardPath = scPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := httptest.NewServer(srv)
+	resp, _ := http.Get(ps.URL + "/health")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	// Wait for JSONL write before Close
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(jsonlPath); err == nil && len(b) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ps.Close()
+	srv.Close()
+
+	data, err := os.ReadFile(scPath)
+	if err != nil {
+		t.Fatalf("scorecard_path not written: %v", err)
+	}
+	if !strings.Contains(string(data), `"routes"`) {
+		t.Fatalf("scorecard content: %s", data)
+	}
+}

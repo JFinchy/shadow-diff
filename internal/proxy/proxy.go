@@ -18,6 +18,7 @@ import (
 	"github.com/your-org/shadow-diff/internal/config"
 	"github.com/your-org/shadow-diff/internal/diff"
 	"github.com/your-org/shadow-diff/internal/safety"
+	"github.com/your-org/shadow-diff/internal/scorecard"
 	"github.com/your-org/shadow-diff/internal/telemetry"
 )
 
@@ -194,18 +195,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shadowReq.Header.Set(s.traceHeader, traceID)
-	writeAttempt := false
-	dryRunViolation := false
 	if s.allowMut && s.dryRunHeader != "" {
 		shadowReq.Header.Set(s.dryRunHeader, "true")
 	}
-	// P5.3 side-effect census: count write dispatches and dry-run contract gaps.
-	if s.allowMut && strings.ToUpper(r.Method) != http.MethodGet && strings.ToUpper(r.Method) != http.MethodHead {
-		writeAttempt = true
-		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
+
+	// P5.3 side-effect census: non-GET/HEAD or GraphQL mutation payloads.
+	writeAttempt := false
+	if s.allowMut {
+		m := strings.ToUpper(r.Method)
+		if m != http.MethodGet && m != http.MethodHead {
+			writeAttempt = true
+		} else if safety.IsGraphQLMutationRequest(r, reqBody) {
+			writeAttempt = true
+		}
+	}
+	// Dry-run contract: must be configured AND present on the outgoing request.
+	// (Config requires dry_run_header when allow_mutations; still verify the
+	// header actually made it onto the shadow request before enqueue.)
+	dryRunViolation := false
+	if writeAttempt {
 		if s.dryRunHeader == "" || shadowReq.Header.Get(s.dryRunHeader) == "" {
 			dryRunViolation = true
-			s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
 		}
 	}
 
@@ -229,20 +239,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}) {
 		// Pool full or closed: this goroutine still owns the capture.
 		releaseCapture(prim)
+		return
+	}
+	// Count only after the job is actually queued (matches scorecard/JSONL).
+	if writeAttempt {
+		s.metrics.Inc(telemetry.CounterSideEffectDispatched, 1)
+		if dryRunViolation {
+			s.metrics.Inc(telemetry.CounterDryRunMissing, 1)
+		}
 	}
 }
 
 // resolveTraceID prefers an inbound W3C traceparent trace-id (hex 32), then the
 // configured correlation header, else a new hex ID. Always sanitized.
 func resolveTraceID(r *http.Request, traceHeader string) string {
-	if tp := r.Header.Get("traceparent"); len(tp) >= 55 {
-		// version-traceid-spanid-flags; trace-id is 32 hex after first 3+1+32
-		// W3C: 00-<32hex>-<16hex>-<2hex>
-		if len(tp) >= 56 && tp[2] == '-' && tp[35] == '-' {
-			tid := tp[3:35]
-			if s := sanitizeTraceID(tid); s != "" {
-				return s
-			}
+	// W3C traceparent is exactly 55 chars: "00-" + 32hex + "-" + 16hex + "-" + 2hex
+	if tp := r.Header.Get("traceparent"); len(tp) == 55 && tp[2] == '-' && tp[35] == '-' {
+		tid := tp[3:35]
+		if s := sanitizeTraceID(tid); s != "" && len(s) == 32 {
+			return s
 		}
 	}
 	if v := r.Header.Get(traceHeader); v != "" {
@@ -303,10 +318,16 @@ func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request
 }
 
 // Close waits for in-flight shadow dispatches, then closes the JSONL writer.
+// If output.scorecard_path is set, a scorecard JSON is written from the log.
 func (s *Server) Close() {
 	s.pool.Wait()
 	if s.jsonl != nil {
 		_ = s.jsonl.Close()
+	}
+	if s.cfg.Output.ScorecardPath != "" && s.cfg.Output.JSONLPath != "" {
+		if sc, err := scorecard.BuildFile(s.cfg.Output.JSONLPath); err == nil {
+			_ = sc.WriteJSON(s.cfg.Output.ScorecardPath)
+		}
 	}
 }
 
@@ -344,6 +365,16 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 				ShadowVal:  "unparseable",
 			}}
 		}
+	}
+	// Status divergence is always a mismatch even when bodies match
+	// (e.g. both empty but primary 200 vs shadow 404).
+	if prim.Status != shadowStatus {
+		mismatches = append(mismatches, diff.Mismatch{
+			Path:       "$.status",
+			Kind:       diff.KindStatusDiff,
+			PrimaryVal: prim.Status,
+			ShadowVal:  shadowStatus,
+		})
 	}
 	// Always record the observation (clean or dirty) so the scorecard can count
 	// samples per route; denoise ignores records with zero mismatches.

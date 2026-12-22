@@ -80,3 +80,11 @@ func TestGateFailsDryRunViolation(t *testing.T) {
 		t.Fatal("dry_run_violation must fail gate")
 	}
 }
+
+func TestRouteMatchesBarePath(t *testing.T) {
+	s := sc(scorecard.RouteStats{Route: "GET /invoices/:id", Samples: 100, Matched: 100})
+	res := Evaluate(s, Options{MinSamples: 50, Routes: []string{"/invoices"}})
+	if !res.Ready {
+		t.Fatalf("bare path /invoices should match GET /invoices/:id: %v", res.Reasons)
+	}
+}

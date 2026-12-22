@@ -142,6 +142,7 @@ func runGate(args []string) int {
 	routesCSV := fs.String("routes", "", "comma-separated route templates to evaluate")
 	requireAll := fs.Bool("require-all-routes", false, "fail when a listed route has no samples")
 	jsonOut := fs.Bool("json", false, "print machine-readable result JSON")
+	since := fs.Duration("since", 0, "ignore samples older than this duration (e.g. 24h)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -165,11 +166,16 @@ func runGate(args []string) int {
 			}
 		}
 	}
+	var sinceTime time.Time
+	if *since > 0 {
+		sinceTime = time.Now().Add(-*since)
+	}
 	res := gate.Evaluate(sc, gate.Options{
 		MinSamples:       *minSamples,
 		MaxMismatchRate:  *maxRate,
 		Routes:           routeList,
 		RequireAllRoutes: *requireAll,
+		Since:            sinceTime,
 	})
 	if *jsonOut {
 		b, _ := json.Marshal(res)

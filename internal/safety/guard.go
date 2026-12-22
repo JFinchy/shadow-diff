@@ -126,6 +126,12 @@ func (g *StaticGuard) DryRunHeader() string { return g.dryRunHeader }
 // non-GET/HEAD by default). When operationName selects a mutation — or cannot
 // be resolved against a document that contains mutations — fails closed.
 func isGraphQLMutation(contentType string, body []byte) bool {
+	return IsGraphQLMutationBody(contentType, body)
+}
+
+// IsGraphQLMutationBody reports whether a payload is a GraphQL mutation document.
+// Exported for side-effect census (P5.3).
+func IsGraphQLMutationBody(contentType string, body []byte) bool {
 	if len(body) == 0 {
 		return false
 	}
@@ -147,6 +153,18 @@ func isGraphQLMutation(contentType string, body []byte) bool {
 		return false
 	}
 	return selectedOperationKind(payload.Query, payload.OperationName) == "mutation"
+}
+
+// IsGraphQLMutationRequest reports mutations via body or URL query params.
+// Exported for side-effect census (P5.3).
+func IsGraphQLMutationRequest(r *http.Request, body []byte) bool {
+	if IsGraphQLMutationBody(r.Header.Get("Content-Type"), body) {
+		return true
+	}
+	if isGraphQLMutationQuery(r) {
+		return true
+	}
+	return false
 }
 
 // selectedOperationKind resolves which operation runs: named operation when

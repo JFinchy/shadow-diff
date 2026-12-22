@@ -4,6 +4,7 @@ package gate
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/your-org/shadow-diff/internal/scorecard"
 )
@@ -21,7 +22,20 @@ type Options struct {
 	MaxMismatchRate  float64  // default 0
 	Routes           []string // optional allowlist of route templates
 	RequireAllRoutes bool     // fail if any listed route is unseen
-	ExpectedRoutes   []string // routes that must appear when RequireAllRoutes
+	// Since, when non-zero, drops samples older than this cutoff (staleness).
+	Since time.Time
+}
+
+// routeMatchesWant matches a scorecard route key against a user want string.
+func routeMatchesWant(route, want string) bool {
+	if route == want {
+		return true
+	}
+	// Bare path: "/invoices" or "/invoices/:id" matches "GET /invoices/:id"
+	if strings.HasPrefix(want, "/") {
+		return strings.HasSuffix(route, want) || strings.Contains(route, " "+want)
+	}
+	return false
 }
 
 // Result is the gate decision.
@@ -49,20 +63,36 @@ func Evaluate(sc *scorecard.Scorecard, opts Options) Result {
 		byRoute[r.Route] = r
 	}
 
-	// Filter to allowlist if provided.
+	// Filter to allowlist if provided. Accepts full "METHOD /template" keys
+	// or bare path templates ("/invoices", "/invoices/:id") matched by suffix.
 	scope := sc.Routes
 	if len(opts.Routes) > 0 {
 		scope = nil
 		for _, want := range opts.Routes {
 			want = strings.TrimSpace(want)
-			if r, ok := byRoute[want]; ok {
-				scope = append(scope, r)
-			} else if opts.RequireAllRoutes {
+			matched := false
+			for _, r := range sc.Routes {
+				if routeMatchesWant(r.Route, want) {
+					scope = append(scope, r)
+					matched = true
+				}
+			}
+			if !matched && opts.RequireAllRoutes {
 				res.Ready = false
 				res.Reasons = append(res.Reasons, fmt.Sprintf("route %q unseen (required)", want))
 				res.Failing = append(res.Failing, want)
 			}
 		}
+	}
+
+	if !opts.Since.IsZero() {
+		var filtered []scorecard.RouteStats
+		for _, r := range scope {
+			if r.LastSampleAt.IsZero() || !r.LastSampleAt.Before(opts.Since) {
+				filtered = append(filtered, r)
+			}
+		}
+		scope = filtered
 	}
 
 	if len(scope) == 0 && res.Ready {

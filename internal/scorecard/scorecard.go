@@ -22,6 +22,7 @@ type RouteStats struct {
 	MismatchRate        float64   `json:"mismatch_rate"`
 	PrimaryLatencyP95   int64     `json:"primary_latency_p95_ms"`
 	ShadowLatencyP95    int64     `json:"shadow_latency_p95_ms"`
+	LatencyDeltaP95     int64     `json:"p95_latency_delta_ms"`
 	ShadowWriteAttempts int       `json:"shadow_write_attempts"`
 	DryRunViolations    int       `json:"dry_run_violations"`
 	LastSampleAt        time.Time `json:"last_sample_at"`
@@ -44,6 +45,7 @@ type Observation struct {
 	Path             string    `json:"path"`
 	PrimaryLatencyMS int64     `json:"primary_latency_ms"`
 	ShadowLatencyMS  int64     `json:"shadow_latency_ms"`
+	LatencyDeltaMS   int64     `json:"latency_delta_ms"`
 	WriteAttempt     bool      `json:"write_attempt,omitempty"`
 	DryRunViolation  bool      `json:"dry_run_violation,omitempty"`
 	Mismatches       []any     `json:"mismatches"`
@@ -182,7 +184,7 @@ func isIDSegment(s string) bool {
 type routeAccum struct {
 	samples, matched, mismatched    int
 	writeAttempts, dryRunViolations int
-	primLats, shadowLats            []int64
+	primLats, shadowLats, deltaLats []int64
 	last                            time.Time
 	pathCounts                      map[string]int
 }
@@ -209,6 +211,7 @@ func (a *routeAccum) add(obs Observation) {
 	}
 	a.primLats = append(a.primLats, obs.PrimaryLatencyMS)
 	a.shadowLats = append(a.shadowLats, obs.ShadowLatencyMS)
+	a.deltaLats = append(a.deltaLats, obs.LatencyDeltaMS)
 	if obs.EmittedAt.After(a.last) {
 		a.last = obs.EmittedAt
 	}
@@ -246,6 +249,7 @@ func (a *routeAccum) stats(route string) RouteStats {
 		MismatchRate:        rate,
 		PrimaryLatencyP95:   p95(a.primLats),
 		ShadowLatencyP95:    p95(a.shadowLats),
+		LatencyDeltaP95:     p95(a.deltaLats),
 		ShadowWriteAttempts: a.writeAttempts,
 		DryRunViolations:    a.dryRunViolations,
 		LastSampleAt:        a.last,
@@ -259,11 +263,15 @@ func p95(ds []int64) int64 {
 	}
 	cp := append([]int64(nil), ds...)
 	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
-	idx := (len(cp) * 95) / 100
-	if idx >= len(cp) {
-		idx = len(cp) - 1
+	// nearest-rank: smallest index such that rank >= ceil(0.95*n)
+	rank := (len(cp)*95 + 99) / 100 // ceil
+	if rank < 1 {
+		rank = 1
 	}
-	return cp[idx]
+	if rank > len(cp) {
+		rank = len(cp)
+	}
+	return cp[rank-1]
 }
 
 // Markdown renders a human-readable table.
@@ -272,12 +280,13 @@ func (s *Scorecard) Markdown() string {
 	fmt.Fprintf(&b, "# Shadow readiness scorecard\n\n")
 	fmt.Fprintf(&b, "Generated: %s · samples=%d dirty=%d routes=%d\n\n",
 		s.GeneratedAt.Format(time.RFC3339), s.Total, s.Dirty, len(s.Routes))
-	b.WriteString("| Route | Samples | Matched | Dirty | Rate | p95 prim | p95 shadow | Top paths |\n")
-	b.WriteString("|-------|---------|---------|-------|------|----------|------------|----------|\n")
+	b.WriteString("| Route | Samples | Matched | Dirty | Rate | p95 Δms | Writes | Dry-run viol | Top paths |\n")
+	b.WriteString("|-------|---------|---------|-------|------|---------|--------|--------------|----------|\n")
 	for _, r := range s.Routes {
-		fmt.Fprintf(&b, "| %s | %d | %d | %d | %.1f%% | %dms | %dms | %s |\n",
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %.1f%% | %d | %d | %d | %s |\n",
 			r.Route, r.Samples, r.Matched, r.Mismatched, r.MismatchRate*100,
-			r.PrimaryLatencyP95, r.ShadowLatencyP95, strings.Join(r.TopMismatchPaths, ", "))
+			r.LatencyDeltaP95, r.ShadowWriteAttempts, r.DryRunViolations,
+			strings.Join(r.TopMismatchPaths, ", "))
 	}
 	return b.String()
 }
