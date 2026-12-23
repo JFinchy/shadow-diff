@@ -209,14 +209,26 @@ func (p *Pool) dispatch(job *shadowJob) {
 	defer resp.Body.Close()
 	// Bounded capture of the shadow body for structural diff. Read one byte
 	// past the cap so truncation is detectable exactly (hitting the cap is
-	// not proof of truncation).
-	shadowBody, _ := io.ReadAll(io.LimitReader(resp.Body, p.maxBody+1))
+	// not proof of truncation). A mid-body read error is a transport failure —
+	// never diff the partial prefix as if it were the complete response.
+	shadowBody, readErr := io.ReadAll(io.LimitReader(resp.Body, p.maxBody+1))
+	if readErr != nil {
+		p.failed.Add(1)
+		p.onFailure()
+		notified = true
+		p.onResult(job, 0, nil, readErr, time.Since(shadowStart))
+		return
+	}
 	if int64(len(shadowBody)) > p.maxBody {
 		shadowBody = shadowBody[:p.maxBody]
 		job.shadowTruncated = true
 	}
 	// Accept-Encoding: identity is advisory — decode if the upstream gzip'd anyway.
-	shadowBody = decodeByContentEncoding(shadowBody, resp.Header.Get("Content-Encoding"))
+	var decTruncated bool
+	shadowBody, decTruncated = decodeByContentEncoding(shadowBody, resp.Header.Get("Content-Encoding"))
+	if decTruncated {
+		job.shadowTruncated = true
+	}
 	shadowLatency := time.Since(shadowStart)
 	if resp.StatusCode >= 500 {
 		p.failed.Add(1)

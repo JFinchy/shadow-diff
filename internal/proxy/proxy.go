@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -121,7 +122,10 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 }
 
 // ServeHTTP serves the primary path and, when eligible, enqueues async shadow work.
-// Ineligible requests stream straight through with no body buffering and no tee.
+// Method-ineligible requests stream straight through with no body buffering
+// and no tee. Guard rejections (sampling/breaker/GraphQL) may buffer up to
+// max_body_bytes first — mutation detection needs the request body — but
+// still skip the tee and dispatch nothing.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	maxBody := s.cfg.Safety.MaxBodyBytes
 	method := strings.ToUpper(r.Method)
@@ -305,6 +309,12 @@ func (s *Server) buildShadowRequest(r *http.Request, body []byte) (*http.Request
 	}
 	req.Header = r.Header.Clone()
 	req.Host = s.shadowBase.Host
+	// Strip hop-by-hop headers (RFC 7230 §6.1). ReverseProxy removes them
+	// for the primary hop only; the shadow must not inherit Connection,
+	// Upgrade, TE, etc. from the inbound request.
+	for _, h := range hopByHopHeaders {
+		req.Header.Del(h)
+	}
 	// Always ask the shadow for an identity body so structural diff sees JSON,
 	// not a second gzip stream (Transport will not auto-decode cloned headers).
 	req.Header.Set("Accept-Encoding", "identity")
@@ -342,11 +352,14 @@ func (s *Server) Close() error {
 // It also writes a minimal dirty record so a panicking observation cannot
 // vanish from the corpus and let the gate pass on successes alone.
 func (s *Server) handleWorkerPanic(job *shadowJob, r any) {
+	// Registered first so even a panicking log handler cannot escape this
+	// handler while we are already inside dispatch's recover-defer.
+	defer func() { _ = recover() }()
 	s.log.Error("shadow worker panic recovered", "panic", fmt.Sprint(r))
 	s.metrics.Inc(telemetry.CounterWorkerPanic, 1)
-	// Never re-enter emitResult (it may be what panicked) and never let a
-	// second failure inside this handler kill the worker.
-	defer func() { _ = recover() }()
+	// Fail closed: a panicking observation still leaves a dirty record so the
+	// gate cannot pass on successes alone. Write directly — re-entering
+	// emitResult would re-run the code that panicked.
 	if job == nil || job.prim == nil || job.recorded {
 		return
 	}
@@ -445,13 +458,43 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		}
 		return
 	}
-	// Bodies cut off at max_body_bytes are torn JSON: diffing them yields a
-	// permanent false-dirty. Emit nothing instead — the route then fails the
-	// gate on missing samples (fail closed) rather than on fake mismatches.
+	// Bodies cut off at max_body_bytes (or the gzip decode ceiling) are torn
+	// JSON: they cannot be compared. Record them as dirty with a distinct
+	// kind — unknown parity must never count as a clean sample, and the route
+	// stays visible to scorecard/gate instead of vanishing.
 	if prim.Truncated || job.shadowTruncated {
+		which := "shadow_truncated"
+		switch {
+		case prim.Truncated && job.shadowTruncated:
+			which = "both_truncated"
+		case prim.Truncated:
+			which = "primary_truncated"
+		}
 		s.metrics.Inc(telemetry.CounterDiffSkippedTruncated, 1)
-		s.log.Debug("skip diff: response body truncated at max_body_bytes",
-			"path", job.path, "primary_truncated", prim.Truncated, "shadow_truncated", job.shadowTruncated)
+		s.metrics.Inc(telemetry.CounterMismatch, 1)
+		s.markDispatched(job)
+		job.recorded = true
+		if err := s.jsonl.Write(&telemetry.DiffResult{
+			RequestID:        job.requestID,
+			TraceID:          job.traceID,
+			Method:           job.method,
+			Path:             job.path,
+			PrimaryStatus:    prim.Status,
+			ShadowStatus:     shadowStatus,
+			LatencyDeltaMS:   shadowLatency.Milliseconds() - job.primaryLat.Milliseconds(),
+			PrimaryLatencyMS: job.primaryLat.Milliseconds(),
+			ShadowLatencyMS:  shadowLatency.Milliseconds(),
+			QueueWaitMS:      time.Since(job.enqueuedAt).Milliseconds(),
+			WriteAttempt:     job.writeAttempt,
+			Mismatches: []any{diff.Mismatch{
+				Path:       "$.shadow",
+				Kind:       diff.KindBodyTruncated,
+				PrimaryVal: nil,
+				ShadowVal:  which,
+			}},
+		}); err != nil {
+			s.log.Error("jsonl write failed", "err", err)
+		}
 		return
 	}
 	s.markDispatched(job)
@@ -476,9 +519,11 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		}
 	}
 	// Status divergence is always a mismatch even when bodies match
-	// (e.g. both empty but primary 200 vs shadow 404).
+	// (e.g. both empty but primary 200 vs shadow 404). Appended after the
+	// emit cap so it can never be re-truncated away.
+	mismatchesAny := mismatchesToAny(mismatches)
 	if prim.Status != shadowStatus {
-		mismatches = append(mismatches, diff.Mismatch{
+		mismatchesAny = append(mismatchesAny, diff.Mismatch{
 			Path:       "$.status",
 			Kind:       diff.KindStatusDiff,
 			PrimaryVal: prim.Status,
@@ -487,7 +532,7 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 	}
 	// Always record the observation (clean or dirty) so the scorecard can count
 	// samples per route; denoise ignores records with zero mismatches.
-	if len(mismatches) > 0 {
+	if len(mismatchesAny) > 0 {
 		s.metrics.Inc(telemetry.CounterMismatch, 1)
 	}
 	queueWait := time.Since(job.enqueuedAt).Milliseconds()
@@ -504,7 +549,7 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		QueueWaitMS:      queueWait,
 		WriteAttempt:     job.writeAttempt,
 		DryRunViolation:  job.dryRunViolation,
-		Mismatches:       mismatchesToAny(mismatches),
+		Mismatches:       mismatchesAny,
 	}
 	job.recorded = true
 	if err := s.jsonl.Write(result); err != nil {
@@ -523,49 +568,80 @@ func (s *Server) markDispatched(job *shadowJob) {
 }
 
 // decodeCapturedBody gunzips a capture when Content-Encoding says so.
+// A decode that hits maxDecodeBytes marks the capture truncated so the torn
+// body is never diffed as if complete.
 func decodeCapturedBody(c *capture) []byte {
-	return decodeByContentEncoding(c.Body, c.Header.Get("Content-Encoding"))
-}
-
-// decodeByContentEncoding gunzips body when encoding indicates gzip
-// (handles "gzip", "gzip, deflate", case variants). On decode failure the
-// original bytes are returned.
-func decodeByContentEncoding(body []byte, contentEncoding string) []byte {
-	enc := strings.ToLower(contentEncoding)
-	if !strings.Contains(enc, "gzip") {
-		return body
-	}
-	zr, err := gzip.NewReader(bytes.NewReader(body))
-	if err != nil {
-		return body
-	}
-	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, maxDecodeBytes))
-	if err != nil {
-		// Truncated/corrupt gzip: keep raw bytes rather than a torn decode.
-		return body
+	out, truncated := decodeByContentEncoding(c.Body, c.Header.Get("Content-Encoding"))
+	if truncated {
+		c.Truncated = true
 	}
 	return out
 }
 
+// decodeByContentEncoding gunzips body when encoding indicates gzip
+// (handles "gzip", "gzip, deflate", case variants). On decode failure the
+// original bytes are returned. truncated reports that the decoded output hit
+// maxDecodeBytes and is only a prefix of the real body.
+func decodeByContentEncoding(body []byte, contentEncoding string) (out []byte, truncated bool) {
+	enc := strings.ToLower(contentEncoding)
+	if !strings.Contains(enc, "gzip") {
+		return body, false
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body, false
+	}
+	defer zr.Close()
+	// Read one byte past the ceiling: hitting it exactly means the decoded
+	// body was cut off (a plain LimitReader would return a clean EOF).
+	decoded, err := io.ReadAll(io.LimitReader(zr, maxDecodeBytes+1))
+	if err != nil {
+		// Truncated/corrupt gzip: keep raw bytes rather than a torn decode.
+		return body, false
+	}
+	if len(decoded) > maxDecodeBytes {
+		return decoded[:maxDecodeBytes], true
+	}
+	return decoded, false
+}
+
 const maxDecodeBytes = 16 << 20 // 16MB decode ceiling (defense in depth)
+
+// hopByHopHeaders per RFC 7230 §6.1 — must not be forwarded to the shadow.
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
 
 // maxEmittedValueBytes caps a single mismatch value written to JSONL. Leaves
 // can be as large as max_body_bytes; truncating at emit keeps one record
 // proportionate to the response instead of duplicating multi-MB blobs.
 const maxEmittedValueBytes = 64 << 10 // 64KB
 
+// maxEmittedPathBytes caps a mismatch path: paths are built from raw JSON
+// keys, so a single huge key × 256 mismatches would otherwise blow past the
+// reader cap. A hash suffix keeps truncated paths distinguishable.
+const maxEmittedPathBytes = 4 << 10 // 4KB
+
 // maxMismatchesPerRecord bounds mismatches stored per JSONL record (and the
-// worker memory spent building them). 256 × (2×64KB values + path) stays
-// comfortably under telemetry.MaxJSONLLineBytes so the analysis CLIs can
-// always read the proxy's own output back.
+// worker memory spent building them). Worst case ≈ 256 × (4KB path + 2×64KB
+// values) ≈ 35MB, comfortably under telemetry.MaxJSONLLineBytes so the
+// analysis CLIs can always read the proxy's own output back.
 const maxMismatchesPerRecord = 256
 
 func mismatchesToAny(in []diff.Mismatch) []any {
 	// Backstop for callers with unlimited diff.Options: one record must stay
 	// within the reader cap. When Compare capped the walk, its exact-count
-	// marker sits at index maxMismatchesPerRecord (a status diff may follow
-	// it) — never re-truncate an already-capped record.
+	// marker sits at index maxMismatchesPerRecord — never re-truncate an
+	// already-capped record. (The status diff is appended by emitResult
+	// after this conversion and is never subject to the cap.)
 	if n := len(in); n > maxMismatchesPerRecord && in[maxMismatchesPerRecord].Kind != diff.KindTruncated {
 		omitted := n - maxMismatchesPerRecord
 		capped := make([]diff.Mismatch, 0, maxMismatchesPerRecord+1)
@@ -580,11 +656,20 @@ func mismatchesToAny(in []diff.Mismatch) []any {
 	}
 	out := make([]any, len(in))
 	for i, m := range in {
+		m.Path = truncatePath(m.Path)
 		m.PrimaryVal = truncateEmitted(m.PrimaryVal)
 		m.ShadowVal = truncateEmitted(m.ShadowVal)
 		out[i] = m
 	}
 	return out
+}
+
+func truncatePath(p string) string {
+	if len(p) <= maxEmittedPathBytes {
+		return p
+	}
+	sum := sha256.Sum256([]byte(p))
+	return p[:maxEmittedPathBytes] + "~" + hex.EncodeToString(sum[:8])
 }
 
 func truncateEmitted(v any) any {

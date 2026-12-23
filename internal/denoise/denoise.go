@@ -177,8 +177,11 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 
 	// Promote ignore_paths candidates.
 	for _, st := range byPath {
+		// Require minCount *classified* observations: null pairs count toward
+		// Total (they are real evidence) but not toward the ratio, so they
+		// must not let a rule promote on a handful of classified samples.
 		classified := st.Timestamps + st.UUIDs + st.Other
-		if classified == 0 || st.Total < minCount {
+		if classified < minCount {
 			continue
 		}
 		ratioTS := float64(st.Timestamps) / float64(classified)

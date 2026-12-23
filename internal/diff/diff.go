@@ -31,6 +31,11 @@ const (
 	// KindShadowError records a shadow transport failure (timeout/refused)
 	// as a dirty observation; ShadowVal is "timeout" or "transport_error".
 	KindShadowError = "shadow_error"
+	// KindBodyTruncated records that one or both bodies exceeded
+	// max_body_bytes (or the gzip decode ceiling) and could not be compared;
+	// ShadowVal names which side ("primary_truncated" | "shadow_truncated" |
+	// "both_truncated"). Counted as dirty — unknown parity must not pass.
+	KindBodyTruncated = "body_truncated"
 )
 
 // Options controls normalization before comparison.

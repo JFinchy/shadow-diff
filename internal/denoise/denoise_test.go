@@ -222,3 +222,23 @@ func TestAnalyzeOversizedLine(t *testing.T) {
 		t.Fatalf("records = %d, want 1", res.Records)
 	}
 }
+
+// Null pairs count toward Total but not the ratio: 3 nulls + 1 timestamp
+// must NOT promote an ignore_paths rule from a single classified sample.
+func TestNullPairsDoNotInflateRulePromotion(t *testing.T) {
+	var b strings.Builder
+	// 3 missing_shadow records where primary value was null (both sides nil
+	// after emit → NullPairs) …
+	for i := 0; i < 3; i++ {
+		fmt.Fprintf(&b, `{"mismatches":[{"path":"$.a.field","kind":"missing_shadow","primary_val":null,"shadow_val":null}]}`+"\n")
+	}
+	// … plus a single timestamp observation (classified=1 < minCount=3).
+	fmt.Fprintf(&b, `{"mismatches":[{"path":"$.a.field","kind":"value_diff","primary_val":"2024-01-01T00:00:00Z","shadow_val":"2024-01-01T00:00:01Z"}]}`+"\n")
+	res, err := Analyze(strings.NewReader(b.String()), 0.80, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.IgnorePaths) != 0 {
+		t.Fatalf("rule must not promote on 1 classified sample: %+v", res.IgnorePaths)
+	}
+}

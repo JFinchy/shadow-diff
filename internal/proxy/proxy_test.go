@@ -1,12 +1,16 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1175,9 +1179,10 @@ func TestPoolFailureNotDoubleReportedOnPanic(t *testing.T) {
 	}
 }
 
-// Truncated captures (response > max_body_bytes) must skip the diff instead
-// of recording a permanent false-dirty.
-func TestEmitResultSkipsTruncatedBodies(t *testing.T) {
+// Truncated bodies (response > max_body_bytes) must produce a dirty
+// body_truncated record — unknown parity can never count as clean, and the
+// route must stay visible to scorecard/gate instead of vanishing.
+func TestEmitResultRecordsTruncatedBodies(t *testing.T) {
 	dir := t.TempDir()
 	jsonlPath := filepath.Join(dir, "m.jsonl")
 	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
@@ -1205,11 +1210,22 @@ func TestEmitResultSkipsTruncatedBodies(t *testing.T) {
 	}
 	data, err := os.ReadFile(jsonlPath)
 	if err != nil {
-		// No file content is fine — but the file exists (opened by New).
-		data = nil
+		t.Fatal(err)
 	}
-	if len(data) != 0 {
-		t.Fatalf("truncated bodies must not produce records: %s", data)
+	if c := strings.Count(string(data), "body_truncated"); c != 2 {
+		t.Fatalf("body_truncated records = %d, want 2: %s", c, data)
+	}
+	if !strings.Contains(string(data), `"primary_truncated"`) || !strings.Contains(string(data), `"shadow_truncated"`) {
+		t.Fatalf("truncation side labels missing: %s", data)
+	}
+
+	// Both records must count as dirty samples for the gate.
+	sc, err := scorecard.BuildFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sc.Routes) != 1 || sc.Routes[0].Mismatched != 2 {
+		t.Fatalf("routes = %+v, want 2 dirty samples", sc.Routes)
 	}
 }
 
@@ -1230,5 +1246,167 @@ func TestTruncateEmittedNonString(t *testing.T) {
 	// Scalars pass through untouched.
 	if got := truncateEmitted(42.5); got != 42.5 {
 		t.Fatalf("scalar modified: %v", got)
+	}
+}
+
+// Mismatch paths (built from raw JSON keys) must be capped too — a huge key
+// × 256 mismatches would otherwise blow past the reader cap.
+func TestMismatchPathsTruncatedInJSONL(t *testing.T) {
+	hugeKey := strings.Repeat("k", 200<<10) // 200KB key
+	in := make([]diff.Mismatch, 0, 8)
+	for i := 0; i < 8; i++ {
+		in = append(in, diff.Mismatch{
+			Path:       "$." + hugeKey + fmt.Sprintf("[%d]", i),
+			Kind:       diff.KindValueDiff,
+			PrimaryVal: 1,
+			ShadowVal:  2,
+		})
+	}
+	out := mismatchesToAny(in)
+	for i, v := range out {
+		m := v.(diff.Mismatch)
+		if len(m.Path) > maxEmittedPathBytes+len("~")+16 {
+			t.Fatalf("out[%d] path len = %d, want <= %d", i, len(m.Path), maxEmittedPathBytes+17)
+		}
+	}
+	enc, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc) >= telemetry.MaxJSONLLineBytes {
+		t.Fatalf("record = %d bytes, must be < %d", len(enc), telemetry.MaxJSONLLineBytes)
+	}
+}
+
+// A gzip decode that hits the 16MB ceiling must mark the capture truncated
+// (never diff the torn prefix as a complete body).
+func TestDecodeCeilingMarksTruncated(t *testing.T) {
+	// Build a gzip payload whose decoded size exceeds maxDecodeBytes.
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	chunk := make([]byte, 1<<20)
+	for i := 0; i < 17; i++ { // 17MB of zeros compresses tiny
+		if _, err := zw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &capture{Body: buf.Bytes(), Header: http.Header{"Content-Encoding": []string{"gzip"}}}
+	out := decodeCapturedBody(c)
+	if !c.Truncated {
+		t.Fatal("decode ceiling must mark capture truncated")
+	}
+	if len(out) != maxDecodeBytes {
+		t.Fatalf("decoded len = %d, want %d", len(out), maxDecodeBytes)
+	}
+
+	// Small gzip must not be marked.
+	var small bytes.Buffer
+	sw := gzip.NewWriter(&small)
+	sw.Write([]byte(`{"ok":true}`))
+	sw.Close()
+	c2 := &capture{Body: small.Bytes(), Header: http.Header{"Content-Encoding": []string{"gzip"}}}
+	out2 := decodeCapturedBody(c2)
+	if c2.Truncated {
+		t.Fatal("small gzip must not be truncated")
+	}
+	if string(out2) != `{"ok":true}` {
+		t.Fatalf("decoded = %q", out2)
+	}
+}
+
+// A mid-body read failure on the shadow hop must be recorded as a dirty
+// transport failure, never diffed as a complete (possibly clean) body.
+func TestPoolMidBodyReadErrorRecordedAsTransportFailure(t *testing.T) {
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+
+	// Raw TCP server: valid status line + Content-Length larger than what we
+	// send, then close → client sees unexpected EOF mid-body.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"ok\":tru")
+		// connection closes with only 10 of 100 bytes delivered
+	}()
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+
+	cfg := testConfig(primary.URL, "http://"+ln.Addr().String())
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	resp, err := http.Get(ps.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	var data []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, _ = os.ReadFile(jsonlPath)
+		if len(data) > 0 && strings.Contains(string(data), "shadow_error") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(data), "shadow_error") {
+		t.Fatalf("mid-body failure not recorded: %s", data)
+	}
+	if !strings.Contains(string(data), `"transport_error"`) {
+		t.Fatalf("want transport_error classification: %s", data)
+	}
+}
+
+// Hop-by-hop headers from the inbound request must not reach the shadow.
+func TestBuildShadowRequestStripsHopByHopHeaders(t *testing.T) {
+	shadowURL, err := url.Parse("http://shadow.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{shadowBase: shadowURL}
+	inbound, err := http.NewRequest(http.MethodGet, "http://primary.example.com/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound.Header.Set("Connection", "close")
+	inbound.Header.Set("Upgrade", "websocket")
+	inbound.Header.Set("Te", "trailers")
+	inbound.Header.Set("X-Custom", "keep")
+
+	req, err := s.buildShadowRequest(inbound, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"Connection", "Upgrade", "Te"} {
+		if v := req.Header.Get(h); v != "" {
+			t.Errorf("hop-by-hop header %s leaked to shadow: %q", h, v)
+		}
+	}
+	if req.Header.Get("X-Custom") != "keep" {
+		t.Error("end-to-end header must survive")
 	}
 }
