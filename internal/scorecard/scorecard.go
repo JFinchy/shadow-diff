@@ -41,6 +41,10 @@ type Scorecard struct {
 	DryRunViolations int          `json:"dry_run_violations"`
 }
 
+// maxPathCountsPerRoute caps distinct mismatch paths tracked per route for
+// the top-3 report (consumer-side memory bound).
+const maxPathCountsPerRoute = 1_000
+
 // Observation is one JSONL line (subset used for scoring).
 type Observation struct {
 	Method           string    `json:"method"`
@@ -211,6 +215,11 @@ func (a *routeAccum) add(obs Observation) {
 		for _, m := range obs.Mismatches {
 			if mm, ok := m.(map[string]any); ok {
 				if p, ok := mm["path"].(string); ok {
+					// Cardinality cap: only the top-3 paths are reported, so
+					// unbounded dynamic keys must not grow this map forever.
+					if _, seen := a.pathCounts[p]; !seen && len(a.pathCounts) >= maxPathCountsPerRoute {
+						continue
+					}
 					a.pathCounts[p]++
 				}
 			}

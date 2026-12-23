@@ -3,6 +3,7 @@ package gate
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -65,8 +66,9 @@ func Evaluate(sc *scorecard.Scorecard, opts Options) Result {
 	if opts.MinSamples <= 0 {
 		opts.MinSamples = 50
 	}
-	// MaxMismatchRate < 0 is invalid — treat as 0 (fail closed on any dirty).
-	if opts.MaxMismatchRate < 0 {
+	// MaxMismatchRate < 0 or NaN is invalid — treat as 0 (fail closed on any
+	// dirty; NaN would otherwise make every rate comparison false).
+	if math.IsNaN(opts.MaxMismatchRate) || opts.MaxMismatchRate < 0 {
 		opts.MaxMismatchRate = 0
 	}
 

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,3 +84,22 @@ func TestMetricsCounters(t *testing.T) {
 		t.Error("unknown should be 0")
 	}
 }
+
+// A failed JSONL write must stick so Close surfaces it (non-zero exit).
+func TestJSONLWriterStickyError(t *testing.T) {
+	w := &failWriter{}
+	j := NewJSONLWriter(w)
+	if err := j.Write(&DiffResult{Method: "GET", Path: "/x"}); err == nil {
+		t.Fatal("Write must return the underlying error")
+	}
+	if j.Err() == nil {
+		t.Fatal("Err must retain the first failure")
+	}
+	if err := j.Close(); err == nil {
+		t.Fatal("Close must surface the sticky error")
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +190,17 @@ func TestRouteMatchesWantSegmentBoundaries(t *testing.T) {
 		if got := routeMatchesWant(c.route, c.wantPath); got != c.expect {
 			t.Errorf("routeMatchesWant(%q, %q) = %v, want %v", c.route, c.wantPath, got, c.expect)
 		}
+	}
+}
+
+// NaN max-mismatch-rate must clamp to 0 (fail closed): without the clamp,
+// `rate > NaN` is always false and a dirty route would pass.
+func TestGateNaNMaxMismatchRateFailsClosed(t *testing.T) {
+	s := sc(scorecard.RouteStats{
+		Route: "GET /dirty", Samples: 50, Matched: 49, Mismatched: 1, MismatchRate: 0.02,
+	})
+	res := Evaluate(s, Options{MinSamples: 50, MaxMismatchRate: math.NaN()})
+	if res.Ready {
+		t.Fatal("NaN max-mismatch-rate must not bypass the mismatch check")
 	}
 }

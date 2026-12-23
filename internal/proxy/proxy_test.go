@@ -1410,3 +1410,87 @@ func TestBuildShadowRequestStripsHopByHopHeaders(t *testing.T) {
 		t.Error("end-to-end header must survive")
 	}
 }
+
+// The primary-side gzip decode ceiling must be observed by emitResult's
+// truncation check (decode happens before the check) — a >16MB decoded body
+// is recorded as primary_truncated, never diffed torn.
+func TestEmitResultGzipCeilingRecordedAsTruncated(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	chunk := make([]byte, 1<<20)
+	for i := 0; i < 17; i++ { // decoded size 17MB > 16MB ceiling
+		if _, err := zw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	jsonlPath := filepath.Join(dir, "m.jsonl")
+	cfg := testConfig("http://127.0.0.1:1", "http://127.0.0.1:2")
+	cfg.Output.JSONLPath = jsonlPath
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv.emitResult(&shadowJob{
+		enqueuedAt: time.Now(), requestID: "9", method: http.MethodGet, path: "/gzip",
+		prim: &capture{
+			Status: 200,
+			Header: http.Header{"Content-Encoding": []string{"gzip"}},
+			Body:   buf.Bytes(),
+		},
+	}, 200, []byte(`{"ok":true}`), nil, time.Millisecond)
+	srv.Close()
+
+	if n := srv.Metrics().Get(telemetry.CounterDiffSkippedTruncated); n != 1 {
+		t.Fatalf("skipped_truncated = %d, want 1 (decode ceiling must hit the truncation check)", n)
+	}
+	data, err := os.ReadFile(jsonlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "body_truncated") || !strings.Contains(string(data), "primary_truncated") {
+		t.Fatalf("gzip ceiling not recorded as primary_truncated: %s", data)
+	}
+}
+
+// Pool saturation/closure must surface a dropped-observation counter so
+// silent losses are at least diagnosable.
+func TestPoolDroppedCountedInMetrics(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer primary.Close()
+	shadow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer shadow.Close()
+
+	dir := t.TempDir()
+	cfg := testConfig(primary.URL, shadow.URL)
+	cfg.Safety.SampleRate = 1.0
+	cfg.Output.JSONLPath = filepath.Join(dir, "m.jsonl")
+	srv, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ps := httptest.NewServer(srv)
+	defer ps.Close()
+
+	srv.pool.Close() // subsequent enqueues are dropped
+	resp, err := http.Get(ps.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if n := srv.Metrics().Get(telemetry.CounterPoolDropped); n < 1 {
+		t.Fatalf("pool.dropped = %d, want >= 1", n)
+	}
+}

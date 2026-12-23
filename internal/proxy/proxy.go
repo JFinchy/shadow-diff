@@ -247,6 +247,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		dryRunHeader: s.dryRunHeader,
 	}) {
 		// Pool full or closed: this goroutine still owns the capture.
+		s.metrics.Inc(telemetry.CounterPoolDropped, 1)
 		releaseCapture(prim)
 		return
 	}
@@ -333,7 +334,9 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.pool.Wait()
 		if s.jsonl != nil {
-			_ = s.jsonl.Close()
+			if err := s.jsonl.Close(); err != nil && s.closeErr == nil {
+				s.closeErr = fmt.Errorf("jsonl: %w", err)
+			}
 		}
 		if s.cfg.Output.ScorecardPath != "" && s.cfg.Output.JSONLPath != "" {
 			sc, err := scorecard.BuildFile(s.cfg.Output.JSONLPath)
@@ -458,6 +461,12 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		}
 		return
 	}
+	// Decode the primary capture first: a gzip decode that hits the 16MB
+	// ceiling marks prim.Truncated, which the check below must see. (The
+	// shadow body was already decoded in the pool.)
+	primBody := decodeCapturedBody(prim)
+	shadowDecoded := shadowBody
+
 	// Bodies cut off at max_body_bytes (or the gzip decode ceiling) are torn
 	// JSON: they cannot be compared. Record them as dirty with a distinct
 	// kind — unknown parity must never count as a clean sample, and the route
@@ -498,10 +507,6 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 		return
 	}
 	s.markDispatched(job)
-
-	// Both sides are decoded (primary via Content-Encoding; shadow in pool).
-	primBody := decodeCapturedBody(prim)
-	shadowDecoded := shadowBody
 
 	mismatches, err := diff.Compare(primBody, shadowDecoded, s.diffOpts)
 	if err != nil {
@@ -558,8 +563,10 @@ func (s *Server) emitResult(job *shadowJob, shadowStatus int, shadowBody []byte,
 }
 
 // markDispatched increments the side-effect dispatch counter exactly once per
-// job, and only when a JSONL record for that job is about to be written, so
-// the counter and scorecard write_attempt counts cannot diverge.
+// job, and only when a non-violation JSONL record for that job is about to be
+// written, so the counter and scorecard write_attempt counts stay aligned
+// (dry-run violations are attempts that were deliberately NOT dispatched and
+// are counted only by the scorecard).
 func (s *Server) markDispatched(job *shadowJob) {
 	if job.writeAttempt && !job.countedDispatched {
 		job.countedDispatched = true

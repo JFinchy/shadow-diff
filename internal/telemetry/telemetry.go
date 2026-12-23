@@ -40,6 +40,7 @@ const (
 	CounterDryRunMissing        = "shadow.side_effect.dry_run_missing"
 	CounterWorkerPanic          = "shadow.worker_panic"
 	CounterDiffSkippedTruncated = "shadow.diff.skipped_truncated"
+	CounterPoolDropped          = "shadow.pool.dropped"
 )
 
 // MaxJSONLLineBytes bounds one JSONL record when parsing. The proxy can
@@ -100,6 +101,9 @@ type JSONLWriter struct {
 	enc *json.Encoder
 	// OwnsClose is true when the writer opened the file.
 	owns io.Closer
+	// err is the first sticky write/close failure so shutdown can surface
+	// it (exit non-zero) instead of silently losing records.
+	err error
 }
 
 // NewJSONLWriter wraps w.
@@ -124,7 +128,13 @@ func (j *JSONLWriter) Write(result *DiffResult) error {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.enc.Encode(result)
+	if err := j.enc.Encode(result); err != nil {
+		if j.err == nil {
+			j.err = err
+		}
+		return err
+	}
+	return nil
 }
 
 // Close closes the underlying file if this writer owns it.
@@ -132,9 +142,18 @@ func (j *JSONLWriter) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.owns != nil {
-		return j.owns.Close()
+		if err := j.owns.Close(); err != nil && j.err == nil {
+			j.err = err
+		}
 	}
-	return nil
+	return j.err
+}
+
+// Err returns the first sticky write/close error, if any.
+func (j *JSONLWriter) Err() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.err
 }
 
 // HasMoreNonEmpty reports whether the scanner has another non-blank line.

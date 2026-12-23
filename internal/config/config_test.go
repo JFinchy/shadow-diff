@@ -241,3 +241,35 @@ safety:
 		t.Errorf("error = %v, want shadow_timeout_ms", err)
 	}
 }
+
+// yaml.v3 parses ".nan" to float64 NaN; both bounds checks pass for NaN, so
+// it must be rejected explicitly (exit 2).
+func TestNaNArejected(t *testing.T) {
+	cases := []struct {
+		name, yaml, wantSub string
+	}{
+		{"sample_rate nan", `
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+safety:
+  sample_rate: .nan
+`, "sample_rate"},
+		{"float_tolerance nan", `
+primary_url: "http://a.example.com"
+shadow_url: "http://b.example.com"
+diff:
+  float_tolerance: .nan
+`, "float_tolerance"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil {
+				t.Fatal("NaN must be rejected")
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %v, want %q", err, tc.wantSub)
+			}
+		})
+	}
+}

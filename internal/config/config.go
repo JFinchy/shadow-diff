@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"time"
@@ -120,7 +121,8 @@ func (c *Config) Validate() error {
 	if c.PrimaryURL == c.ShadowURL {
 		return fmt.Errorf("primary_url and shadow_url must differ")
 	}
-	if c.Safety.SampleRate < 0 || c.Safety.SampleRate > 1 {
+	if math.IsNaN(c.Safety.SampleRate) || c.Safety.SampleRate < 0 || c.Safety.SampleRate > 1 {
+		// NaN slips through both bounds checks — yaml.v3 accepts ".nan".
 		return fmt.Errorf("safety.sample_rate: must be in [0, 1], got %g", c.Safety.SampleRate)
 	}
 	if c.Safety.ShadowTimeoutMS <= 0 {
@@ -150,7 +152,7 @@ func (c *Config) Validate() error {
 		// sending unmarked shadow writes; reject at config time (exit 2).
 		return fmt.Errorf("safety.dry_run_header: must be a valid HTTP header name (got %q)", c.Safety.DryRunHeader)
 	}
-	if c.Diff.FloatTolerance < 0 {
+	if math.IsNaN(c.Diff.FloatTolerance) || c.Diff.FloatTolerance < 0 {
 		return fmt.Errorf("diff.float_tolerance: must be >= 0, got %g", c.Diff.FloatTolerance)
 	}
 	if c.Output.JSONLPath == "" {

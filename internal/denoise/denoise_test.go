@@ -242,3 +242,27 @@ func TestNullPairsDoNotInflateRulePromotion(t *testing.T) {
 		t.Fatalf("rule must not promote on 1 classified sample: %+v", res.IgnorePaths)
 	}
 }
+
+// Corpora with dynamic object keys must not grow byPath without bound.
+func TestUniquePathCardinalityCap(t *testing.T) {
+	var b strings.Builder
+	// One record with more distinct paths than the cap allows.
+	fmt.Fprintf(&b, `{"mismatches":[`)
+	for i := 0; i < maxUniquePaths+5; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"path":"$.dyn.key%d","kind":"value_diff","primary_val":%d,"shadow_val":%d}`, i, i, i+1)
+	}
+	b.WriteString("]}\n")
+	res, err := Analyze(strings.NewReader(b.String()), 0.80, 3)
+	if err != nil {
+		t.Fatalf("cardinality cap must not error: %v", err)
+	}
+	if res.Records != 1 {
+		t.Fatalf("records = %d, want 1", res.Records)
+	}
+	if res.Mismatches != maxUniquePaths+5 {
+		t.Fatalf("mismatches = %d, want %d (counting is unaffected by the cap)", res.Mismatches, maxUniquePaths+5)
+	}
+}

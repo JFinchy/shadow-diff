@@ -22,6 +22,9 @@ const (
 	DefaultMinRatio = 0.80
 	// DefaultMinCount is the minimum mismatch observations at a path.
 	DefaultMinCount = 3
+	// maxUniquePaths caps distinct path stats per run (consumer-side memory
+	// bound against corpora with dynamic object keys).
+	maxUniquePaths = 10_000
 )
 
 var (
@@ -142,6 +145,11 @@ func Analyze(r io.Reader, minRatio float64, minCount int) (*Result, error) {
 			res.Mismatches++
 			st, ok := byPath[m.Path]
 			if !ok {
+				// Cardinality cap: dynamic object keys (UUIDs, tenant slugs)
+				// must not grow this map without bound on a large corpus.
+				if len(byPath) >= maxUniquePaths {
+					continue
+				}
 				st = &PathStats{Path: m.Path}
 				byPath[m.Path] = st
 			}

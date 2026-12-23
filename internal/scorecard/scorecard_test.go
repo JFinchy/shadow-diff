@@ -102,3 +102,28 @@ func TestBuildSkipsTornFinalLine(t *testing.T) {
 		t.Fatal("interior corruption must fail")
 	}
 }
+
+// Per-route pathCounts must stay capped even with unbounded dynamic keys.
+func TestPathCountsCardinalityCap(t *testing.T) {
+	var b strings.Builder
+	for r := 0; r < 3; r++ {
+		b.WriteString(`{"method":"GET","path":"/x","mismatches":[`)
+		for i := 0; i < maxPathCountsPerRoute+50; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `{"path":"$.dyn.k%d","kind":"value_diff","primary_val":1,"shadow_val":2}`, i)
+		}
+		b.WriteString("]}\n")
+	}
+	s, err := Build(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatalf("pathCounts cap must not error: %v", err)
+	}
+	if len(s.Routes) != 1 || s.Routes[0].Mismatched != 3 {
+		t.Fatalf("routes = %+v", s.Routes)
+	}
+	if len(s.Routes[0].TopMismatchPaths) > 3 {
+		t.Fatalf("top paths = %d, want <= 3", len(s.Routes[0].TopMismatchPaths))
+	}
+}
